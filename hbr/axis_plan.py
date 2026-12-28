@@ -1,0 +1,107 @@
+"""从已启用的队伍快照生成战斗步骤。普通回合编号与轴行序号分开。"""
+
+from collections import deque
+from dataclasses import dataclass
+from .axis_store import AFTER, BEFORE, EXTRA, member, turn_options
+
+
+@dataclass(frozen=True)
+class AxisStep:
+    kind: str
+    label: str
+    turn: int = 0
+    front: tuple = ()
+    actor: int = 0
+    skill: str = ""
+    name: str = ""
+    target: int = 0
+    level: int = 0
+    battle: bool = True
+
+
+def swaps(current, front):
+    """仅使用已在客户端验证过的前后排交换。前前互换暂借一个后排位。"""
+    current, front = tuple(current), tuple(front)
+    if (
+        sorted(current) != [1, 2, 3, 4, 5, 6]
+        or len(set(front)) != 3
+        or not set(front) <= set(current)
+    ):
+        raise ValueError("无法确认队伍顺序")
+    queue = deque([(current, ())])
+    visited = {current}
+    while queue:
+        state, path = queue.popleft()
+        if state[:3] == front:
+            return path
+        for i in range(3):
+            for j in range(3, 6):
+                nxt = list(state)
+                nxt[i], nxt[j] = nxt[j], nxt[i]
+                nxt = tuple(nxt)
+                if nxt not in visited:
+                    visited.add(nxt)
+                    queue.append((nxt, path + ((i, j, nxt),)))
+    raise ValueError("无法排出指定前排")
+
+
+def starts(row):
+    if row.get("od") and not row.get("od_auto"):
+        return int(row["od"][2])
+    return 0
+
+
+def compile_steps(doc):
+    rows = doc["turns"]
+    steps = []
+    for i, (label, _) in enumerate(turn_options(rows)):
+        row = rows[i]
+        level = starts(row)
+        if level and not row["od"].endswith("Bonus1"):
+            raise ValueError(f"第 {i + 1} 行缺少 OD 起点，请从 Bonus1 开始")
+        front = tuple(row["front"])
+        prefix = (f"第 {i + 1} 行 · {label} " + row.get("od", "")).strip()
+        ordinary = label != EXTRA and not row.get("od")
+        if level:
+            if row["od_position"] == BEFORE:
+                steps.append(
+                    AxisStep(
+                        "pre",
+                        f"{prefix} · 打开前置 OD{level}",
+                        turn=int(label[1:]) if label != EXTRA else 0,
+                        level=level,
+                    )
+                )
+            steps.append(
+                AxisStep("choose", f"{prefix} · 等待菜单并选择 OD{level}", level=level)
+            )
+        steps.append(
+            AxisStep(
+                "ready",
+                f"{prefix} · 等待我方指令并核对站位",
+                turn=int(label[1:]) if ordinary else 0,
+                front=front,
+            )
+        )
+        for move in row["moves"]:
+            actor, target = move["actor"], move["target"]
+            who = member(doc, actor)["character"]
+            dest = " → " + member(doc, target)["character"] if target else ""
+            steps.append(
+                AxisStep(
+                    "skill",
+                    f"{prefix} · {who} · {move['name']}{dest}",
+                    front=front,
+                    actor=actor,
+                    skill=move["skill"],
+                    name=move["name"],
+                    target=target,
+                )
+            )
+        following = rows[i + 1] if i + 1 < len(rows) else {}
+        post = starts(following) if following.get("od_position") == AFTER else 0
+        suffix = f"并预约后置 OD{post}" if post else ""
+        steps.append(
+            AxisStep("attack", f"{prefix} · 开始行动{suffix}", front=front, level=post)
+        )
+    return steps

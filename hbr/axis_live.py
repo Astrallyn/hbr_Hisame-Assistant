@@ -1,0 +1,724 @@
+"""实机战斗轴。核对原操作是否生效，后置预约独立高速检测。"""
+
+import re
+from time import monotonic, sleep
+from concurrent.futures import ThreadPoolExecutor
+import cv2
+from .axis_plan import swaps
+from .axis_capture import frames
+from .foreground import ForegroundWindow
+from .axis_screen import BattleImages, Reservation, bar_light, usable
+from .party_read import SLOTS, panel, command_page, target_page, template, similarity
+from .party_pages import arrow, switch_icon, title_strip
+from .axis_paging import locate, moved
+from .overdrive import ENTRY, read_menu, selection_point, badge
+from .vision import recognize, recognize_line, canonical
+from .window import foreground
+from .flow import END
+from .skirmish_cycle import check_return
+from .feedback import ClickAttempts, Loading, Recover, MAX_ATTEMPTS
+from .catalog import ROOT
+
+# 选档后旧指令页可能短暂重现。等待进场动画，再逐帧校验站位。
+OD_ENTRY_DELAY = 1.2
+PARTY_CHECK_LIMIT = 48
+
+
+def manual_command(frame):
+    return command_page(frame) and not panel(frame) and read_menu(frame) is None
+
+
+def ally_prompt(screen):
+    # 指令页底部常驻「选择攻击目标」，不能当作技能的友方选人提示。
+    for word, _, score in screen.words:
+        text = canonical(word)
+        if score <= 0.84 or any(s in text for s in ("攻击目标", "敌方", "敌人")):
+            continue
+        if re.search(
+            r"选择(?:要|技能|使用|施放|施加|生效|的|一个|一名)*(?:对象|目标|友方|我方|角色|队员|队友)",
+            text,
+        ):
+            return True
+    return False
+
+
+class ActionTimeout(RuntimeError):
+    pass
+
+
+class EndOfBattle(Exception):
+    pass
+
+
+def ocr_turn(frame):
+    # 角色可能遮住 TURN 左半边，整行与数字独立读到同一结果才直接采用。
+    line = cv2.resize(frame[448:474, 90:180], None, fx=3, fy=3)
+    text, confidence = recognize_line(line)
+    found = re.fullmatch(r"turn([1-9]\d?)", text)
+    if found and confidence >= 0.90:
+        digits, score = recognize_line(line[:, 171:])
+        if digits == found[1]:
+            if score >= 0.95:
+                return int(digits)
+            # 待机动作可能与数字相叠，换一个取景范围再次核对。
+            wider = cv2.resize(frame[446:476, 148:181], None, fx=3, fy=3)
+            second, confidence = recognize_line(wider)
+            if second == digits and min(score, confidence) >= 0.90:
+                return int(digits)
+    crop = cv2.resize(frame[446:477, 90:178], None, fx=3, fy=3)
+    words = "".join(
+        w
+        for w, _, s in sorted(recognize(crop), key=lambda item: item[1][0])
+        if s >= 0.88
+    )
+    found = re.fullmatch(r"turn([1-9]\d?)", canonical(words))
+    return int(found[1]) if found else None
+
+
+def outcome(screen, watch_enemy=False):
+    check_return(screen)
+    if screen.get("blocked") is not None:
+        raise RuntimeError(screen.warning or "战斗出现异常或失败提示")
+    for key in END:
+        if screen.get(key) is not None:
+            raise EndOfBattle(key)
+    if screen.get("auto_on") is not None:
+        raise RuntimeError("战斗轴要求游戏 AUTO 已关闭")
+    if watch_enemy and any(
+        canonical(w) in ("敌方行动", "敌方回合", "敌方攻击", "enemyturn", "enemyphase")
+        for w, _, s in screen.words
+        if s >= 0.85
+    ):
+        raise RuntimeError("已进入敌方行动，停止后置 OD 预约")
+
+
+class AxisLive:
+    def __init__(self, driver):
+        self.cfg = driver.cfg
+        self.doc = self.cfg.axis_doc
+        self.window = driver.window
+        self.detector = driver.detector
+        self.control = driver.control
+        self.log = driver.log
+        self.images = BattleImages(self.doc["team"])
+        self.order = None
+        self.pre_retry = None
+
+    def wait(self, seconds=0):
+        self.deadline += self.control.wait(seconds)
+        if monotonic() >= self.deadline:
+            raise RuntimeError(f"超时 · {self.step.label}，未重复提交行动")
+
+    def capture(self, source=None):
+        self.wait()
+        version = self.control.version
+        f = (source or self.window.capture)()
+        self.wait()
+        if version != self.control.version:
+            return self.capture(source)
+        self.version = version
+        return f
+
+    def click(self, xy, clicks):
+        self.wait()
+        if self.version != self.control.version:
+            raise RuntimeError("暂停前的画面已失效，取消点击")
+        return clicks.send(self.window, xy, self.log)
+
+    def click_checked(self, point, unchanged):
+        """持续核对原控件，至少两帧保持原状才补点。"""
+        clicks = ClickAttempts()
+        self.click(point, clicks)
+        sent = monotonic()
+        version = self.version
+        matches = 0
+
+        def check(frame):
+            nonlocal sent, matches
+            if (
+                frame is None
+                or self.version != version
+                or monotonic() - sent < (0.9 if clicks.sent else 0.08)
+            ):
+                matches = 0
+                return
+            matches = matches + 1 if unchanged(frame) else 0
+            if matches < 2:
+                return
+            if clicks.exhausted:
+                raise Recover(f"{self.step.label} · {clicks.sent} 次点击后仍停在原页面")
+            if self.click(point, clicks):
+                self.log(f"核对后点击 {clicks.sent}/{clicks.limit} · {self.step.label}")
+            sent = monotonic()
+            matches = 0
+
+        return check
+
+    def execute(self, step):
+        self.step = step
+        self.deadline = monotonic() + self.cfg.battle_timeout
+        try:
+            methods = {
+                "pre": self.pre,
+                "choose": self.choose,
+                "ready": self.ready,
+                "skill": self.skill,
+                "attack": self.attack,
+            }
+            methods[step.kind](step)
+            return step.kind
+        except EndOfBattle as end:
+            return end.args[0]
+
+    def wait_frame(
+        self,
+        predicate,
+        timeout=None,
+        timeout_error=None,
+        retry=None,
+        identity=None,
+        source=None,
+    ):
+        """同一控制版本下，连续两帧的页面和可选识别结果均须匹配。"""
+        end = monotonic() + timeout if timeout else None
+        loading = Loading(self.log)
+        uncertain = False
+        last_check = monotonic()
+        previous = None
+        while True:
+            f = loading.read(lambda: self.capture(source))
+            if f is None:
+                uncertain = True
+                previous = None
+                if retry:
+                    retry(None)
+                self.wait(0.25)
+                continue
+            if predicate(f):
+                uncertain = True
+                if retry:
+                    retry(None)
+                value = identity(f) if identity else True
+                stamp = (self.version, value) if value is not None else None
+                if stamp is not None and previous == stamp:
+                    return f
+                previous = stamp
+            else:
+                previous = None
+                if retry:
+                    retry(f)
+            if previous is None and monotonic() - last_check > 1.5:
+                outcome(self.detector.scan(f))
+                last_check = monotonic()
+            if end is not None and monotonic() >= end:
+                if timeout_error and not uncertain:
+                    raise timeout_error()
+                raise RuntimeError("未等到预期画面 · " + self.step.label)
+            self.wait(0.09)
+
+    def wait_party(self, page, expected=None, *, retry=None, timeout=None, source=None):
+        """页面已出现但头像仍在变化时只重读，不重复之前的点击。"""
+        samples = 0
+        last = None
+        issue = ""
+
+        def identify(frame):
+            nonlocal samples, last, issue
+            samples += 1
+            order, reason = self.images.identify(frame, expected)
+            if order is not None and last is not None and order != last:
+                reason = f"六人顺序变化 {last} → {order}"
+            stable = order is not None and last == order
+            last = order
+            if reason:
+                if not issue:
+                    self.log(f"等待头像稳定 · {reason}")
+                issue = reason
+            if not stable and samples >= PARTY_CHECK_LIMIT:
+                detail = issue or "未连续确认六人站位"
+                self.save_party_failure(frame, detail)
+                raise RuntimeError(
+                    f"连续核对 {samples} 帧仍未确认头像 · {detail}，未执行下一步"
+                )
+            return order
+
+        frame = self.wait_frame(
+            page, timeout=timeout, retry=retry, identity=identify, source=source
+        )
+        if issue:
+            self.log(f"头像已稳定 · 共核对 {samples} 帧，六人顺序 {last}")
+        self.order = last
+        return frame
+
+    def save_party_failure(self, frame, detail):
+        # 仅覆盖最近一次的六人头像区域，不保存桌面或完整游戏截图。
+        path = ROOT / "diagnostics" / "last_party.png"
+        try:
+            path.parent.mkdir(exist_ok=True)
+            ok, data = cv2.imencode(".png", frame[519:666, 22:1080])
+            if not ok:
+                raise ValueError("无法编码头像图")
+            path.write_bytes(data.tobytes())
+            self.log(f"头像检查失败 · {detail} · 截图 {path}")
+        except (OSError, ValueError, cv2.error) as exc:
+            self.log(f"未能保存头像诊断图 · {exc}")
+
+    def command(self, turn=0, expected=None, retry=None):
+        if turn:
+            f = self.wait_frame(command_page, retry=retry)
+            retry = None
+            actual = ocr_turn(f)
+            for _ in range(2):
+                if actual is not None:
+                    break
+                self.log(f"T{turn} 回合数字未读清，重新取帧核对")
+                self.wait(0.12)
+                f = self.wait_frame(command_page)
+                actual = ocr_turn(f)
+            if actual is None:
+                screen = self.detector.scan(f)
+                outcome(screen)
+                actual = next(
+                    (i for i in range(1, 100) if screen.get(f"turn_{i}")), None
+                )
+            if actual != turn:
+                raise RuntimeError(
+                    f"应为 T{turn}，当前回合 {actual or '未确认'}，停止推进"
+                )
+        return self.wait_party(manual_command, expected, retry=retry)
+
+    def pre(self, step):
+        f = self.command(step.turn)
+        status = badge(f)
+        if not status or status.queued or status.level < step.level:
+            raise RuntimeError(f"前置 OD{step.level} 不可用或入口未确认，未开始行动")
+        self.pre_retry = self.click_checked(
+            ENTRY,
+            lambda img: (
+                command_page(img)
+                and read_menu(img) is None
+                and self.images.order(img) == self.order
+                and badge(img) == status
+            ),
+        )
+
+    def choose(self, step):
+        retry, self.pre_retry = self.pre_retry, None
+        previous = None
+        last_check = monotonic()
+        loading = Loading(self.log)
+        while True:
+            f = loading.read(self.capture)
+            if f is None:
+                previous = None
+                if retry:
+                    retry(None)
+                self.wait(0.15)
+                continue
+            menu = read_menu(f)
+            if retry:
+                retry(f if menu is None else None)
+            if menu and menu.consistent:
+                if previous is not None and read_menu(previous) == menu:
+                    point = selection_point(previous, f, step.level)
+                    selected = self.click_checked(
+                        point, lambda img: read_menu(img) == menu
+                    )
+                    self.wait_frame(
+                        lambda img: read_menu(img) is None, 8, retry=selected
+                    )
+                    self.log(f"OD{step.level} 选档菜单已关闭，等待进场画面稳定")
+                    self.wait(OD_ENTRY_DELAY)
+                    return
+                previous = f
+            else:
+                previous = None
+                if monotonic() - last_check > 1.5:
+                    outcome(self.detector.scan(f), True)
+                    last_check = monotonic()
+            self.wait(0.12)
+
+    def open_panel(self, slot):
+        self.command(expected=self.order)
+        retry = self.click_checked(
+            SLOTS[slot],
+            lambda img: (
+                command_page(img)
+                and not panel(img)
+                and read_menu(img) is None
+                and self.images.order(img) == self.order
+            ),
+        )
+        self.wait(0.38)
+        return self.wait_party(panel, self.order, timeout=8, retry=retry)
+
+    def ready(self, step):
+        self.command(step.turn)
+        for a, b, after in swaps(self.order, step.front):
+            self.log(f"调整站位 {a + 1} ↔ {b + 1}")
+            original = self.open_panel(a)
+            retry = self.click_checked(
+                SLOTS[b],
+                lambda img: (
+                    panel(img)
+                    and self.images.order(img) == self.order
+                    and similarity(original[85:345, 15:310], img[85:345, 15:310]) > 0.82
+                ),
+            )
+            self.wait(0.45)
+            self.command(expected=after, retry=retry)
+        if self.order[:3] != step.front:
+            raise RuntimeError("前排未就位")
+
+    def down(self):
+        self.wait()
+        if self.control.version != self.version:
+            raise RuntimeError("技能翻页前画面已失效")
+        if self.cfg.use_mouse or (
+            self.cfg.restore_cursor and foreground() == self.window.hwnd
+        ):
+            self.window.check()
+            if foreground() != self.window.hwnd:
+                raise RuntimeError("前台游戏失焦，未翻页")
+            arrow(False)
+            try:
+                # 暂停也必须先释放按键，避免持续按住而跳过整页。
+                sleep(0.065)
+            finally:
+                arrow(True)
+        else:
+            if self.cfg.enhanced:
+                self.window.ready()
+                self.window.activate()
+                self.window.ready()
+            self.window.check()
+            self.window.post(0x100, 0x28, 0x01500001)
+            try:
+                sleep(0.065)
+            finally:
+                self.window.check()
+                self.window.post(0x101, 0x28, 0xC1500001)
+        self.wait(0.45)
+        return self.wait_frame(panel, 4)
+
+    def focus_for_paging(self):
+        if self.window.focus_for_paging():
+            self.log("后台方向键未生效，已请求从助手切回游戏翻页")
+        if foreground() != self.window.hwnd:
+            self.log("请切回游戏 · 后台方向键未生效，等待游戏前台后继续翻页")
+            for _ in range(180):
+                self.wait(0.25)
+                self.window.check()
+                if foreground() == self.window.hwnd:
+                    break
+            else:
+                raise RuntimeError("等待游戏前台超时，未继续翻页")
+        self.wait(0.25)
+        fresh = self.wait_party(panel, self.order, timeout=4)
+        if foreground() != self.window.hwnd:
+            raise RuntimeError("游戏失去焦点，未继续翻页")
+        self.log("已确认游戏前台和队伍，继续核对技能列表")
+        return fresh
+
+    def scroll_skill(self, previous, index):
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            background = self.cfg.restore_cursor and foreground() != self.window.hwnd
+            frame = self.down()
+            if self.images.order(frame) != self.order:
+                raise RuntimeError("技能翻页后队伍不匹配")
+            if similarity(previous[85:345, 15:310], frame[85:345, 15:310]) < 0.82:
+                raise RuntimeError("技能翻页时角色面板已变化")
+            if moved(previous, frame):
+                return frame
+            if attempt < MAX_ATTEMPTS:
+                if background:
+                    # 切换焦点期间列表可能已移动，重新识别后再决定是否发键。
+                    fresh = self.focus_for_paging()
+                    if (
+                        similarity(previous[85:345, 15:310], fresh[85:345, 15:310])
+                        < 0.82
+                    ):
+                        raise RuntimeError("切回游戏后角色面板已变化")
+                    if moved(previous, fresh):
+                        return fresh
+                    frame = fresh
+                self.log(
+                    f"第 {index} 项技能尚未定位，重试翻页 {attempt + 1}/{MAX_ATTEMPTS}"
+                )
+            previous = frame
+        if not self.cfg.use_mouse and not self.cfg.restore_cursor:
+            raise RuntimeError(
+                "窗口按键消息未能翻页，请改用「后台点击复位」或「前台鼠标」"
+            )
+        raise Recover(f"技能列表多次翻页未生效 · 第 {index} 项 · {self.cfg.input_mode}")
+
+    def skill(self, step):
+        if self.order[:3] != step.front:
+            raise RuntimeError("选择技能前排顺序不匹配")
+        person = self.doc["team"]["members"][step.actor - 1]
+        item = next(v for v in person["skills"] if v["skill"] == step.skill)
+        ref = self.open_panel(self.order.index(step.actor))
+        index = item["index"]
+        f = ref
+        for count in range(len(person["skills"]) + 2):
+            if similarity(ref[85:345, 15:310], f[85:345, 15:310]) < 0.82:
+                raise RuntimeError("翻页时角色面板已改变")
+            found = locate(self.images, f, person, item)
+            if found:
+                line, current = found
+                if count or index > 3:
+                    self.log(f"已定位「{current}」· 第 {index} 项 · 屏幕第 {line} 行")
+                break
+            if count == 0:
+                channel = (
+                    "前台方向键"
+                    if self.cfg.use_mouse
+                    or (self.cfg.restore_cursor and foreground() == self.window.hwnd)
+                    else "窗口按键消息"
+                )
+                self.log(
+                    f"查找「{step.name}」· 第 {index} 项 · {self.cfg.input_mode} · {channel}"
+                )
+            if count == len(person["skills"]) + 1:
+                raise RuntimeError(f"遍历后未找到「{step.name}」，请检查角色技能列表")
+            f = self.scroll_skill(f, index)
+        names = [form["name"] for form in item["forms"]]
+        if current != step.name:
+            score, point = switch_icon(f, line, template("switch"))
+            if score < 0.81:
+                raise RuntimeError("技能形态不符，未找到切换按钮")
+            retry = self.click_checked(
+                point,
+                lambda img: (
+                    panel(img)
+                    and self.images.order(img) == self.order
+                    and self.images.visible_name(img, step.actor, line, names)
+                    == current
+                    and switch_icon(img, line, template("switch"))[0] >= 0.81
+                ),
+            )
+            self.wait(0.80)
+            f = self.wait_frame(
+                lambda img: (
+                    panel(img)
+                    and self.images.visible_name(img, step.actor, line, names)
+                    == step.name
+                ),
+                8,
+                retry=retry,
+            )
+        now = self.capture()
+        if (
+            not panel(now)
+            or self.images.order(now) != self.order
+            or similarity(ref[85:345, 15:310], now[85:345, 15:310]) < 0.82
+            or similarity(title_strip(f, line), title_strip(now, line)) < 0.87
+        ):
+            raise RuntimeError("技能选择画面已变化")
+        if not usable(now, line):
+            raise RuntimeError(step.name + " 为灰色，未替换技能或开始行动")
+        retry = self.click_checked(
+            ((710, 194), (690, 317), (669, 441))[line - 1],
+            lambda img: (
+                panel(img)
+                and self.images.order(img) == self.order
+                and usable(img, line)
+                and similarity(ref[85:345, 15:310], img[85:345, 15:310]) >= 0.82
+                and similarity(title_strip(f, line), title_strip(img, line)) >= 0.87
+            ),
+        )
+        self.wait(0.42)
+        if step.target:
+            retry, closed = self.target(step.target, retry)
+            # 选人遮罩下也可能看得见「开始行动」。提示消失且站位稳定才算完成。
+            self.wait_party(closed, self.order, retry=retry)
+        else:
+            self.command(expected=self.order, retry=retry)
+
+    def target_closed(self, frame):
+        if not manual_command(frame):
+            return False
+        screen = self.detector.scan(frame)
+        outcome(screen)
+        return not ally_prompt(screen)
+
+    def target(self, actor, retry=None):
+        slot = self.order.index(actor)
+        key = f"target_{slot + 1}"
+        name = self.images.names[actor]
+        point = SLOTS[slot]
+
+        def selectable(frame):
+            if target_page(frame):
+                return self.images.matches_slot(frame, slot, actor)
+            screen = self.detector.scan(frame)
+            outcome(screen)
+            if ally_prompt(screen):
+                return self.images.matches_slot(frame, slot, actor)
+            # 旧版校准模板只在非指令、非技能页面使用，避免普通头像误命中。
+            if not screen.get(key) or command_page(frame) or panel(frame):
+                return False
+            x, y = screen.get(key)
+            return abs(x - point[0]) <= 60 and abs(y - point[1]) <= 60
+
+        confirmed = self.wait_frame(
+            selectable,
+            timeout=10,
+            retry=retry,
+            timeout_error=lambda: RuntimeError(
+                f"未确认友方目标「{name}」的第 {slot + 1} 位头像，请检查选人提示或校准目标页"
+            ),
+        )
+        self.log(f"选择友方目标 · {name} · 当前第 {slot + 1} 位头像")
+        verify = self.click_checked(point, selectable)
+        self.wait(0.4)
+        # 局部识别命中时，command_page 已排除选人页，不必每帧全屏 OCR。
+        return verify, manual_command if target_page(confirmed) else self.target_closed
+
+    def action_timeout(self):
+        if self.cfg.use_mouse:
+            hint = "请检查游戏是否在前台且无遮挡。"
+        elif self.cfg.restore_cursor:
+            hint = "请检查游戏与助手权限、窗口位置，或改用「前台鼠标」。"
+        else:
+            hint = "本机此前的后台消息未能触发操作，建议改用「后台点击复位」。"
+        return ActionTimeout(
+            f"已用「{self.cfg.input_mode}」发送「开始行动」，6 秒后无法确认是否生效，未重复提交。{hint}"
+        )
+
+    def attack(self, step):
+        f = self.command(expected=self.order)
+        if self.order[:3] != step.front:
+            raise RuntimeError("开始行动前队伍已变化")
+        clicks = ClickAttempts()
+        while not clicks.exhausted:
+            try:
+                return self.submit(step, f, clicks)
+            except ActionTimeout:
+                if f[448:474, 90:180].std() < 2:
+                    raise
+                turn = ocr_turn(f)
+                if not turn:
+                    raise
+                latest = self.wait_frame(command_page, 3)
+                if (
+                    ocr_turn(latest) != turn
+                    or self.images.order(latest) != self.order
+                    or read_menu(latest)
+                    or panel(latest)
+                    or badge(latest) != badge(f)
+                ):
+                    raise
+                if clicks.exhausted:
+                    raise Recover(f"开始行动 {clicks.sent} 次仍在 T{turn} 指令页")
+                self.log(
+                    f"确认仍在 T{turn}，重试开始行动 {clicks.sent + 1}/{clicks.limit}"
+                )
+                f = latest
+
+    def start_action(self, before, clicks):
+        # 定位被打断时未发按下消息。重新核实当前画面后才允许提交。
+        while not self.click((1175, 590), clicks):
+            self.wait(0.08)
+            current = self.command(expected=self.order)
+            if (
+                panel(current)
+                or read_menu(current)
+                or badge(current) != badge(before)
+                or similarity(before[445:480, 90:180], current[445:480, 90:180]) < 0.80
+            ):
+                raise RuntimeError("重新定位期间指令页已变化，未开始行动")
+
+    def submit(self, step, f, clicks):
+        if step.level:
+            # 决策窗口可能只有一帧。首次模板加载放在提交行动前。
+            from .overdrive import digits
+
+            for level in (1, 2, 3):
+                digits(level)
+            read_menu(f)
+            badge(f)
+            with frames(self.window) as grab:
+                # 在提交行动前检查高速取帧接口，避免在动画中途才发现窗口不可读。
+                sample = grab()
+                if (
+                    not manual_command(sample)
+                    or self.images.order(sample) != self.order
+                ):
+                    self.log("高速截图尚未确认头像，重新核对指令页")
+                    f = self.wait_party(
+                        manual_command, self.order, timeout=8, source=grab
+                    ).copy()
+                self.start_action(f, clicks)
+                self.reserve(f, step.level, grab)
+        else:
+            self.start_action(f, clicks)
+            # 先看到指令页退出，下一行才等待它再次出现；同一 T 内也不会复用旧页。
+            self.wait_frame(lambda img: not command_page(img), 6, self.action_timeout)
+
+    def reserve(self, before, level, grab=None):
+        tracker = Reservation(bar_light(before))
+        od_clicks = ClickAttempts()
+        start = monotonic()
+        version = self.version
+        departed = False
+        # 前台模式事先将光标定位至入口。出现亮色后不再执行常规点击的移动等待。
+        prepared = (
+            self.window.prepare_click(ENTRY)
+            if isinstance(self.window, ForegroundWindow)
+            else None
+        )
+        worker = ThreadPoolExecutor(max_workers=1)
+        pending = None
+        checked = start
+        try:
+            while True:
+                f = self.capture(grab)
+                if version != self.version:
+                    raise RuntimeError("后置 OD 预约期间暂停，窗口时机已改变，停止补点")
+                if read_menu(f):
+                    self.log("已进入 OD 选择菜单")
+                    return
+                if pending is not None and pending.done():
+                    outcome(pending.result(), True)
+                    pending = None
+                now = monotonic()
+                if command_page(f):
+                    if departed:
+                        raise RuntimeError(
+                            f"已返回指令页，未确认后置 OD{level}，预约尝试 {tracker.attempts} 次。"
+                            "请检查本回合是否攒够 OD。"
+                        )
+                    if now - start >= 6.0:
+                        raise self.action_timeout()
+                    # 仍在起始页时不点 OD。给客户端留出处理按键的时间。
+                    self.wait(0.01)
+                else:
+                    departed = True
+                    if tracker.update(f, now, level):
+                        if prepared is None:
+                            if not self.click(ENTRY, od_clicks):
+                                tracker.attempts -= 1
+                                tracker.last_try = -100.0
+                                continue
+                        else:
+                            self.wait()
+                            if self.control.version != version:
+                                raise RuntimeError("预约已暂停")
+                            self.window.click_prepared(ENTRY, prepared)
+                        if tracker.attempts == 1:
+                            self.log(
+                                f"后置 OD{level} · 行动提交后 {now - start:.3f} 秒首次尝试预约"
+                            )
+                    if pending is None and now - checked > 0.40:
+                        pending = worker.submit(self.detector.scan, f.copy())
+                        checked = now
+                    if tracker.queued:
+                        self.log(
+                            f"已确认 OD 预约，累计点击 {tracker.attempts} 次，等待我方行动结束"
+                        )
+                        return
+                # 持续取帧，不在两帧间固定睡眠。
+                self.wait()
+        finally:
+            worker.shutdown(wait=False, cancel_futures=True)

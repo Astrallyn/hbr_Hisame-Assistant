@@ -1,0 +1,114 @@
+"""Seraph Database 国服公开 JSON 的唯一入口。仅保存排轴字段。"""
+
+from datetime import datetime
+import json
+import os
+import sys
+from pathlib import Path
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+# 便携版的轴库、读队结果和配置随 EXE 一同移动，不依赖启动时的工作目录。
+ROOT = (
+    Path(sys.executable).resolve().parent / "助手数据"
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent.parent
+)
+CACHE = ROOT / "data/catalog.json"
+SOURCE = "https://master.hbr.quest/v1/cn/"
+TABLES = ("characters", "styles", "skills")
+
+
+def write_json(path: Path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+
+
+def fetch(table):
+    import requests
+
+    for attempt in range(2):
+        try:
+            r = requests.get(SOURCE + table + ".json", timeout=(6, 30))
+            r.raise_for_status()
+            return json.loads(r.content)
+        except (requests.RequestException, ValueError):
+            if attempt:
+                raise
+
+
+def switch_forms(row):
+    """只收录 SkillSwitch 的具名分支，同名条件分支合并。"""
+    groups = {}
+    for part in row.get("parts") or []:
+        if part.get("skill_type") != "SkillSwitch":
+            continue
+        for sub in part.get("strval") or []:
+            if isinstance(sub, dict) and sub.get("name") and sub.get("id"):
+                groups.setdefault(sub["name"], []).append(str(sub["id"]))
+    return groups
+
+
+def normalize(characters, styles, skills):
+    for rows in (characters, styles, skills):
+        if not isinstance(rows, list) or not rows or len({i["id"] for i in rows}) != len(rows):
+            raise ValueError("数据为空或 ID 有重复，保留旧缓存")
+    names = {c["label"]: c["name"].split(" —")[0].strip() for c in characters}
+    cards = {}
+    for row in styles:
+        cards[row["id"]] = dict(
+            character=names[row["chara_label"]],
+            name=row["name"],
+            tier=row["tier"],
+            skills=[s["id"] for s in row["skills"]],
+        )
+    records = {}
+    for row in skills:
+        item = {
+            k: row[k]
+            for k in ("name", "target_type", "sp_cost", "consume_type", "use_count", "hit_count", "desc")
+        }
+        item["style"] = row.get("style", "大师技能")
+        item["passive"] = bool(row.get("passive")) or "PassiveSkill" in row["label"]
+        item["character"] = row.get("chara", "").split(" —")[0].strip() or "光球"
+        if not item["name"] or not isinstance(item["sp_cost"], int):
+            raise ValueError("技能格式变化，保留旧缓存")
+        if forms := switch_forms(row):
+            item["switch_forms"] = forms
+        records[str(row["id"])] = item
+    if any(str(i) not in records for card in cards.values() for i in card["skills"]):
+        raise ValueError("风格引用了未知技能，保留旧缓存")
+    return dict(
+        source=SOURCE,
+        synced=datetime.now().isoformat(timespec="minutes"),
+        characters=names,
+        styles=cards,
+        skills=records,
+    )
+
+
+def sync():
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        data = normalize(*pool.map(fetch, TABLES))
+    write_json(CACHE, data)
+    return data
+
+
+def cost(row):
+    n = row["sp_cost"]
+    return f"{row['consume_type'].upper()} {n if n >= 0 else '可变'}"
+
+
+if __name__ == "__main__":
+    data = sync()
+    print(data["synced"], {k: len(data[k]) for k in TABLES})

@@ -1,0 +1,156 @@
+"""战斗轴用的局部识别。以角色编号绑定模板，不以固定站位猜测成员。"""
+
+import re
+from dataclasses import dataclass
+from .overdrive import badge
+import cv2
+import numpy as np
+from .party_data import TEAMS, read_image, title
+from .party_read import face
+from .party_pages import title_strip
+from .vision import canonical
+
+
+def match(image, patch):
+    return float(
+        cv2.minMaxLoc(cv2.matchTemplate(image, patch, cv2.TM_CCOEFF_NORMED))[1]
+    )
+
+
+MIN_FACE_SCORE = 0.76
+MIN_FACE_GAP = 0.075
+
+
+class BattleImages:
+    def __init__(self, team):
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", team["key"]):
+            raise ValueError("队伍路径不正确")
+        self.root = TEAMS / team["key"]
+        self.names = {m["slot"]: m["character"] for m in team["members"]}
+        self.portraits = []
+        self.skills = {}
+        for m in team["members"]:
+            who = m["slot"]
+            path = self.root / f"{who}_battle.png"
+            if not path.is_file():
+                path = self.root / f"{who}_avatar.png"
+            im = read_image(path)
+            if im.shape[:2] != (68, 68):
+                raise ValueError("缺少战斗头像，请重新读取队伍")
+            self.portraits.append((im, cv2.resize(im, (54, 54))))
+            for item in m["skills"]:
+                for form in item["forms"]:
+                    name = form["image"]
+                    if not re.fullmatch(r"[1-6]_[0-9]+(?:_other)?\.png", name):
+                        raise ValueError("技能标题路径有误")
+                    self.skills[who, form["name"]] = read_image(self.root / name)
+
+    def order(self, frame):
+        return self.identify(frame)[0]
+
+    def portrait(self, frame, slot):
+        patch = face(frame, slot)
+        # 常量图块在归一化相关匹配中可能对每个候选都返回 1.0。
+        if patch.std(axis=(0, 1)).max() < 2:
+            return None, f"第 {slot + 1} 位头像区域无纹理，得分不可用"
+        scores = sorted(
+            (match(pair[int(slot >= 3)], patch), i)
+            for i, pair in enumerate(self.portraits, 1)
+        )
+        best, n = scores[-1]
+        second, other = scores[-2]
+        detail = f"第 {slot + 1} 位头像最接近{self.names[n]}，得分 {best:.3f}，"
+        if best < MIN_FACE_SCORE:
+            return None, detail + f"低于阈值 {MIN_FACE_SCORE:.3f}"
+        if best - second < MIN_FACE_GAP:
+            return None, detail + f"与{self.names[other]} {second:.3f} 过于接近"
+        return n, detail
+
+    def matches_slot(self, frame, slot, actor):
+        """选人时其他不可选头像可能被遮盖，只核对目标本人。"""
+        return self.portrait(frame, slot)[0] == actor
+
+    def identify(self, frame, expected=None):
+        """严格识别六人顺序，返回首个无法确认的位置和原因。"""
+        order = []
+        for slot in range(6):
+            n, detail = self.portrait(frame, slot)
+            if n is None:
+                return None, detail
+            if n in order:
+                return None, detail + f"与第 {order.index(n) + 1} 位识别重复"
+            if expected is not None and expected[slot] != n:
+                return None, detail + f"预期为{self.names[expected[slot]]}"
+            order.append(n)
+        return tuple(order), ""
+
+    def visible_name(self, frame, actor, line, candidates, *, ocr=True):
+        strip = title_strip(frame, line)
+        # 只比较文字区域，切换技能可能共用很长的前缀，分数接近时由 OCR 判别。
+        scores = []
+        for name in candidates:
+            ref = self.skills[actor, name]
+            width = min(378, 12 + 26 * len(name))
+            score = match(strip, ref[:, 4:width])
+            scores.append((score, name))
+        scores.sort(reverse=True)
+        if scores[0][0] >= 0.93 and (
+            len(scores) < 2 or scores[0][0] - scores[1][0] > 0.04
+        ):
+            return scores[0][1]
+        if not ocr:
+            return None
+        value = canonical(title(strip))
+        return next((n for n in candidates if canonical(n) == value), None)
+
+
+def usable(frame, line):
+    # 禁用行的标题是灰字，已采样的白字与灰字亮度分别接近 255 和 160。
+    strip = cv2.cvtColor(title_strip(frame, line)[:, :100], cv2.COLOR_BGR2GRAY)
+    return np.percentile(strip, 98) > 197
+
+
+def bar_light(frame):
+    return float(cv2.cvtColor(frame[51:68, 820:1020], cv2.COLOR_BGR2GRAY).mean())
+
+
+@dataclass
+class Reservation:
+    reference: float
+    dark_frames: int = 0
+    queued: bool = False
+    last_try: float = -100.0
+    attempts: int = 0
+
+    def update(self, frame, now, level=1):
+        if self.queued:
+            return False
+        current = badge(frame)
+        if (
+            current is None
+            or not gauge_present(frame)
+            or (current.queued and bar_light(frame) < max(25, self.reference * 0.60))
+        ):
+            self.dark_frames = 0
+            return False
+        if current.queued:
+            self.dark_frames += 1
+            self.queued = self.dark_frames >= 3
+            return False
+        self.dark_frames = 0
+        if current.level < level:
+            self.last_try = -100.0
+            return False
+        if now - self.last_try < 0.045:
+            return False
+        self.last_try = now
+        self.attempts += 1
+        self.reference = bar_light(frame)
+        return True
+
+
+def gauge_present(frame):
+    # 能量条上下边缘沿水平方向延伸。使用边缘而非能量条内部的填充颜色。
+    band = cv2.cvtColor(frame[40:79, 807:1058], cv2.COLOR_BGR2GRAY)
+    edges = np.abs(np.diff(band.astype(np.float32), axis=0)).mean(axis=1)
+    return bool(edges[3:14].max() > 14 and edges[24:36].max() > 14)

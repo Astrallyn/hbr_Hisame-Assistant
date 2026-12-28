@@ -1,0 +1,143 @@
+"""将实机采集的标题条映射到角色限定的国服技能记录。"""
+
+from pathlib import Path
+from datetime import datetime
+import re
+import cv2
+import numpy as np
+from .catalog import ROOT, CACHE, read_json, write_json
+from .vision import recognize, canonical
+
+TEAMS = ROOT / "teams"
+ACTIVE = TEAMS / "current.json"
+
+
+def current():
+    key = read_json(ACTIVE)["team"]
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", key):
+        raise ValueError("无效队伍目录")
+    return read_json(TEAMS / key / "team.json")
+
+
+def read_image(p):
+    return cv2.imdecode(np.fromfile(str(p), np.uint8), 1)
+
+
+def title(pic):
+    words = recognize(cv2.resize(pic, None, fx=2, fy=2))
+    if not words or min(w[2] for w in words) < 0.85:
+        raise ValueError("技能名置信度不足，请检查名称截图")
+    return "".join(w[0] for w in sorted(words, key=lambda w: w[1][0])).strip()
+
+
+def resolve(skills, character, names):
+    found = []
+    for sid, s in skills.items():
+        if s["passive"] or s["character"] not in (character, "光球"):
+            continue
+        forms = s.get("switch_forms", {})
+        allowed = {canonical(x): x for x in [s["name"], *forms]}
+        if all(canonical(x) in allowed for x in names):
+            if len(set(forms) | {s["name"]}) > 1 and len(names) < 2:
+                raise ValueError(f"{character} 的 {names[0]} 缺少切换形态")
+            found.append(
+                (
+                    sid,
+                    [
+                        dict(
+                            name=allowed[canonical(x)],
+                            branch_ids=forms.get(allowed[canonical(x)], []),
+                        )
+                        for x in names
+                    ],
+                )
+            )
+    if len(found) != 1:
+        raise ValueError(f"{character} 的技能 {names} 未能唯一匹配")
+    return found[0]
+
+
+def identify(db, names):
+    candidates = None
+    for title_text in names:
+        matches = {
+            s["character"]
+            for s in db.values()
+            if not s["passive"]
+            and canonical(title_text)
+            in {canonical(x) for x in [s["name"], *s.get("switch_forms", {})]}
+        }
+        if "光球" in matches:
+            continue
+        candidates = matches if candidates is None else candidates & matches
+    if not candidates or len(candidates) != 1:
+        raise ValueError("不能唯一确定角色，请复核技能名 " + "、".join(names))
+    return candidates.pop()
+
+
+def assemble(source, key, characters, avatars, counts, progress=lambda msg: None):
+    """仅在六人全部匹配后才更新当前队伍指针。"""
+    if (
+        not re.fullmatch(r"[a-zA-Z0-9_-]+", key)
+        or not len(characters) == len(avatars) == len(counts) == 6
+    ):
+        raise ValueError("队伍信息不完整")
+    dest = TEAMS / key
+    dest.mkdir(parents=True, exist_ok=False)
+    db = read_json(CACHE)["skills"]
+    members = []
+    for i, (character, avatar, count) in enumerate(zip(characters, avatars, counts), 1):
+
+        def save(im, tag):
+            path = dest / f"{i}_{tag}.png"
+            cv2.imencode(".png", im)[1].tofile(str(path))
+            return path.name
+
+        def sample(tag):
+            path = Path(source) / f"scan{i}_{tag}.png"
+            im = read_image(path)
+            name = title(im)
+            save(im, tag)
+            return name
+
+        default = sample("default")
+        if count < 1:
+            raise ValueError("未读到技能")
+        originals = [sample(f"{j:02}") for j in range(1, count + 1)]
+        if not character:
+            character = identify(db, originals)
+        member = dict(
+            slot=i,
+            character=character,
+            avatar=save(avatar, "avatar"),
+            default=default,
+            skills=[],
+        )
+        if default != "通常攻击":
+            member["default_id"] = resolve(db, character, [default])[0]
+        for j in range(1, count + 1):
+            tag = f"{j:02}"
+            names = [originals[j - 1]]
+            if (Path(source) / f"scan{i}_{tag}_other.png").exists():
+                before, other, restored = [
+                    sample(tag + "_" + s) for s in ("before", "other", "restore")
+                ]
+                if before != restored or before != names[0] or other == before:
+                    raise ValueError(f"{character} 第 {j} 项切换或复原未确认")
+                names.append(other)
+            sid, forms = resolve(db, character, names)
+            for k, f in enumerate(forms):
+                f["image"] = f"{i}_{tag}" + ("_other" if k else "") + ".png"
+            member["skills"].append(dict(index=j, skill=sid, forms=forms))
+        members.append(member)
+        progress(f"{character} 已核对 {count} 项")
+    data = dict(
+        key=key,
+        read_at=datetime.fromtimestamp(
+            max(x.stat().st_mtime for x in Path(source).glob("scan*_default.png"))
+        ).isoformat(timespec="minutes"),
+        members=members,
+    )
+    write_json(dest / "team.json", data)
+    write_json(ACTIVE, dict(team=key))
+    return data

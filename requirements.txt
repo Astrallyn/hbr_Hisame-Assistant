@@ -1,0 +1,6 @@
+numpy>=1.26
+Pillow>=10
+opencv-python>=4.9
+rapidocr==3.9.1
+onnxruntime>=1.17
+requests>=2.31
