@@ -12,6 +12,9 @@ jobs:
   build:
     if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
     timeout-minutes: 15
     outputs:
       tag: ${{ steps.version.outputs.tag }}

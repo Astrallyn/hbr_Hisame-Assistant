@@ -12,7 +12,7 @@ tag = sys.argv[1]
 src = Path("source")
 if json.loads((src / "release.json").read_bytes())["tag_name"] != tag:
     raise ValueError("公告版本不对应")
-out = Path(f"绯雨小助手-{tag}")
+out = Path(f"Hisame-Assistant-{tag}")
 out.mkdir()
 for name in [
     "main.pyw",
