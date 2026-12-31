@@ -84,7 +84,7 @@ NORMAL 跑图时，若四张卡已发动，刷新后确认三张候选均不在�
 
 ### 维护者发布
 
-公开版使用 1.x.x 版本号。修改 `hbr/__init__.py` 的 `APP_VERSION` 和 `release.json` 中的版本、标题、正文，例如版本号 `1.1.0` 对应标签 `v1.1.0`。运行 `./launcher/build.ps1` 更新启动器的版本信息。确认公开文件清单后，将更新提交到 main。发布工作流在公告文件变更或手动触发时创建 GitHub Release。
+公开版使用 1.x.x 版本号。修改 `hbr/__init__.py` 的 `APP_VERSION` 和 `release.json` 中的版本、标题、正文，例如版本号 `1.1.0` 对应标签 `v1.1.0`。运行 `./launcher/build.ps1` 更新启动器的版本信息。确认公开文件清单后，将更新提交到 main。发布工作流在公告文件变更或手动触发时创建 GitHub Release。免安装包从同名标签生成，附件名为 `Hisame-Assistant-版本号-win-x64.zip`。更新运行库时请核对 `launcher/windows-constraints.txt`。
 
 应用读取同一公开仓库的正式版本，GitHub API 暂不可用时尝试读取仓库中的 [公告文件](release.json)。不需要用户输入 GitHub 密码或令牌。
 

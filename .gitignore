@@ -17,6 +17,8 @@
 !/launcher/Launcher.cs
 !/launcher/app.manifest
 !/launcher/build.ps1
+!/launcher/portable.py
+!/launcher/windows-constraints.txt
 !/data/
 /data/*
 !/data/catalog.json
@@ -37,3 +39,4 @@
 !/.github/workflows/
 /.github/workflows/*
 !/.github/workflows/release.yml
+!/.github/workflows/portable.yml

@@ -1,0 +1,79 @@
+name: Windows 免安装包
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [release.json, .github/workflows/portable.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 核对公开版标签
+        id: version
+        shell: pwsh
+        run: |
+          $tag = (Get-Content release.json -Raw | ConvertFrom-Json).tag_name
+          if ($tag -notmatch '^v1\.\d+\.\d+$') { throw 'Invalid release tag' }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+      - name: 等待正式版标签创建
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          foreach ($i in 1..30) {
+            gh release view "$env:TAG" --repo "$env:GITHUB_REPOSITORY" --json tagName
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Start-Sleep -Seconds 5
+          }
+          throw 'Release not found'
+      - name: 获取已发布版本的程序文件
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.version.outputs.tag }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: 组装运行库，检查窗口、数据库和文字识别
+        run: python -B launcher/portable.py ${{ steps.version.outputs.tag }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable
+          path: Hisame-Assistant-*-win-x64.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  upload:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: portable
+      - name: 附加到同版本正式发行页
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          file="Hisame-Assistant-$TAG-win-x64.zip"
+          sha256sum "$file"
+          gh release upload "$TAG" "$file" --repo "$GITHUB_REPOSITORY"
