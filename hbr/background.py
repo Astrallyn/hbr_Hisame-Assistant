@@ -64,6 +64,13 @@ class BackgroundWindow(GameWindow):
         self.stop = stop
         self.restore = restore
 
+    def cursor_idle(self):
+        if not self.restore:
+            return True
+        origin = cursor()
+        sleep(0.10)
+        return cursor() == origin and not manual_input()
+
     def ready(self):
         self.check()
         if self.stop():
@@ -86,17 +93,17 @@ class BackgroundWindow(GameWindow):
             return False
         return bool(set_foreground(self.hwnd))
 
-    def press(self, point):
+    def press(self, point, hold=HOLD_SECONDS):
         self.post(WM_LBUTTONDOWN, 1, point)
         try:
-            sleep(HOLD_SECONDS)
+            sleep(hold)
         finally:
             # 停止或异常也要向原窗口释放。句柄失效或被其他进程复用时禁止投递。
             if pid_of(self.hwnd) != self.pid:
                 raise RuntimeError("原游戏窗口已失效，停止投递")
             self.post(WM_LBUTTONUP, 0, point)
 
-    def click(self, xy):
+    def click(self, xy, *, hold=HOLD_SECONDS):
         self.ready()
         x, y = map(int, xy)
         if not (0 <= x < SIZE[0] and 0 <= y < SIZE[1]):
@@ -108,7 +115,7 @@ class BackgroundWindow(GameWindow):
         self.ready()
         if not self.restore:
             self.post(WM_MOUSEMOVE, 0, point)
-            self.press(point)
+            self.press(point, hold)
             return
 
         target = target_point(self.hwnd, (x, y))
@@ -126,7 +133,7 @@ class BackgroundWindow(GameWindow):
             if cursor() != target:
                 displaced = True
                 raise CursorMoved("定位时鼠标移动，未点击")
-            self.press(point)
+            self.press(point, hold)
             sleep(RESTORE_DELAY)
         finally:
             # 已发出按下时禁止在此处补点。保留用户的新位置，交给上层核对结果。

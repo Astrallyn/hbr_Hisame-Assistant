@@ -6,7 +6,7 @@ import re
 import cv2
 import numpy as np
 from .catalog import ROOT, CACHE, read_json, write_json
-from .vision import recognize, canonical
+from .vision import recognize, recognize_line, canonical
 from .skill_elements import element
 
 TEAMS = ROOT / "teams"
@@ -31,6 +31,26 @@ def title(pic):
     if not words or min(w[2] for w in words) < 0.85:
         raise ValueError("技能名置信度不足，请检查名称截图")
     return "".join(w[0] for w in sorted(words, key=lambda w: w[1][0])).strip()
+
+
+def skill_titles(db):
+    """单行识别会规范化标点。只用能唯一还原成原名的标题。"""
+    titles = {"通常攻击": "通常攻击"}
+    for skill in db.values():
+        if skill["passive"]:
+            continue
+        for name in (skill["name"], *skill.get("switch_forms", {})):
+            key = canonical(name)
+            titles[key] = name if titles.get(key, name) == name else None
+    return titles
+
+
+def scan_title(pic, titles):
+    # 已经裁好单行标题，正常时无需再次进行整图文字检测。
+    text, confidence = recognize_line(pic)
+    if confidence >= 0.90 and titles.get(text):
+        return titles[text]
+    return title(pic)
 
 
 def resolve(skills, character, names, elements=None):
@@ -96,6 +116,7 @@ def assemble(source, key, characters, avatars, counts, progress=lambda msg: None
     dest = TEAMS / key
     dest.mkdir(parents=True, exist_ok=False)
     db = read_json(CACHE)["skills"]
+    titles = skill_titles(db)
     members = []
     for i, (character, avatar, count) in enumerate(zip(characters, avatars, counts), 1):
 
@@ -107,7 +128,7 @@ def assemble(source, key, characters, avatars, counts, progress=lambda msg: None
         def sample(tag):
             path = Path(source) / f"scan{i}_{tag}.png"
             im = read_image(path)
-            name = title(im)
+            name = scan_title(im, titles)
             save(im, tag)
             return name
 

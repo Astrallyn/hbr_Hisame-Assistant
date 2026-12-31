@@ -7,13 +7,15 @@ import cv2
 from .axis_plan import swaps
 from .axis_capture import frames
 from .foreground import ForegroundWindow
-from .axis_screen import BattleImages, Reservation, bar_light, match, usable
-from .party_read import SLOTS, face, panel, command_page, target_page, template, similarity
+from .background import BackgroundWindow
+from .axis_screen import BattleImages, Reservation, bar_light, usable
+from .party_read import SLOTS, panel, command_page, target_page, template, similarity
 from .party_pages import arrow, scan_focus, switch_icon, title_strip
 from .axis_paging import locate, moved
 from .axis_special import (
     SIDE_POINT, KAREN_FORMS, change_preview, change_visible,
-    changes_portrait, form_label, form_point, side_button,
+    changes_portrait, form_point, side_button,
+    LIMITER_POINT, limiter_state, skill_offset,
 )
 from .overdrive import ENTRY, read_menu, selection_point, badge
 from .vision import recognize, recognize_line, canonical
@@ -34,6 +36,21 @@ def manual_command(frame):
     return command_page(frame) and not panel(frame) and read_menu(frame) is None
 
 
+def unchanged_digits(before, after, threshold):
+    # 纯色模板的归一化相关系数可能为 1，遮挡或丢帧时不能据此补点。
+    a = cv2.cvtColor(before, cv2.COLOR_BGR2GRAY)
+    b = cv2.cvtColor(after, cv2.COLOR_BGR2GRAY)
+    return min(a.std(), b.std()) >= 5 and similarity(a, b) >= threshold
+
+
+def same_front_sp(before, after):
+    for x, _ in SLOTS[:3]:
+        area = slice(527, 563), slice(x + 17, x + 66)
+        if not unchanged_digits(before[area], after[area], 0.90):
+            return False
+    return True
+
+
 def ally_prompt(screen):
     # 指令页底部常驻「选择攻击目标」，不能当作技能的友方选人提示。
     for word, _, score in screen.words:
@@ -49,7 +66,9 @@ def ally_prompt(screen):
 
 
 class ActionTimeout(RuntimeError):
-    pass
+    def __init__(self, message, *, can_retry=False):
+        super().__init__(message)
+        self.can_retry = can_retry
 
 
 class EndOfBattle(Exception):
@@ -189,8 +208,8 @@ class AxisLive:
         outcome(screen, watch_enemy)
 
     def wait(self, seconds=0):
-        self.deadline += self.control.wait(seconds)
-        if monotonic() >= self.deadline:
+        self.control.wait(seconds)
+        if self.control.active_time() >= self.deadline:
             raise RuntimeError(f"超时 · {self.step.label}，未重复提交行动")
 
     def capture(self, source=None):
@@ -203,16 +222,16 @@ class AxisLive:
         self.version = version
         return f
 
-    def click(self, xy, clicks):
+    def click(self, xy, clicks, *, hold=None):
         self.wait()
         if self.version != self.control.version:
             raise RuntimeError("暂停前的画面已失效，取消点击")
-        return clicks.send(self.window, xy, self.log)
+        return clicks.send(self.window, xy, self.log, hold=hold)
 
-    def click_checked(self, point, unchanged):
+    def click_checked(self, point, unchanged, *, hold=None):
         """持续核对原控件，至少两帧保持原状才补点。"""
         clicks = ClickAttempts()
-        self.click(point, clicks)
+        self.click(point, clicks, hold=hold)
         sent = monotonic()
         version = self.version
         matches = 0
@@ -231,7 +250,7 @@ class AxisLive:
                 return
             if clicks.exhausted:
                 raise Recover(f"{self.step.label} · {clicks.sent} 次点击后仍停在原页面")
-            if self.click(point, clicks):
+            if self.click(point, clicks, hold=hold):
                 self.log(f"核对后点击 {clicks.sent}/{clicks.limit} · {self.step.label}")
             sent = monotonic()
             matches = 0
@@ -240,7 +259,7 @@ class AxisLive:
 
     def execute(self, step):
         self.step = step
-        self.deadline = monotonic() + self.cfg.battle_timeout
+        self.deadline = self.control.active_time() + self.cfg.battle_timeout
         try:
             methods = {
                 "pre": self.pre,
@@ -249,7 +268,7 @@ class AxisLive:
                 "change": self.change_form,
                 "side": self.side_skill,
                 "skill": self.skill,
-                "enemy": self.default_enemy,
+                "default": self.default_action,
                 "attack": self.attack,
             }
             methods[step.kind](step)
@@ -265,10 +284,11 @@ class AxisLive:
         retry=None,
         identity=None,
         source=None,
+        loading=None,
     ):
         """同一控制版本下，连续两帧的页面和可选识别结果均须匹配。"""
-        end = monotonic() + timeout if timeout else None
-        loading = Loading(self.log)
+        end = self.control.active_time() + timeout if timeout else None
+        loading = loading or Loading(self.log)
         uncertain = False
         last_check = monotonic()
         previous = None
@@ -281,7 +301,8 @@ class AxisLive:
                     retry(None)
                 self.wait(0.25)
                 continue
-            if predicate(f):
+            matched = predicate(f)
+            if matched:
                 uncertain = True
                 if retry:
                     retry(None)
@@ -294,10 +315,11 @@ class AxisLive:
                 previous = None
                 if retry:
                     retry(f)
-            if previous is None and monotonic() - last_check > (0.55 if self.spiral_return else 1.5):
+            if not matched and monotonic() - last_check > (0.55 if self.spiral_return else 1.5):
                 self.check_outcome(self.detector.scan(f))
                 last_check = monotonic()
-            if end is not None and monotonic() >= end:
+            # 临近截止时首次命中，留出确认第二帧的时间。
+            if end is not None and self.control.active_time() >= end + (0.35 if previous else 0):
                 if timeout_error and not uncertain:
                     raise timeout_error()
                 raise RuntimeError("未等到预期画面 · " + self.step.label)
@@ -443,6 +465,7 @@ class AxisLive:
                 and read_menu(img) is None
                 and self.images.order(img) == self.order
             ),
+            hold=0.10,
         )
         self.wait(0.38)
         return self.wait_party(panel, self.order, timeout=8, retry=retry)
@@ -482,29 +505,41 @@ class AxisLive:
             raise RuntimeError("切换形态前队伍已变化")
         slot = self.order.index(step.actor)
         person = self.doc["team"]["members"][step.actor - 1]
+        target = step.form_target
+        if changes_portrait(person) and not target:
+            raise RuntimeError("请为可怜选择目标头像或保持")
+        if target:
+            def identify(frame):
+                if self.images.order(frame) == self.order:
+                    return self.images.current_form(frame, slot, step.actor)
+
+            ready = self.wait_frame(manual_command, timeout=6, identity=identify)
+            if identify(ready) == target:
+                self.log(f"{step.label} · 当前头像已匹配，跳过 CHANGE")
+                return
         self.open_panel(slot)
 
         def button(f):
-            return form_point(f, person) if panel(f) else None
+            if not panel(f):
+                return None
+            if target and self.images.current_form(f, slot, step.actor) != 3 - target:
+                return None
+            return form_point(f, person)
 
         self.wait_frame(
             button, timeout=5,
             timeout_error=lambda: RuntimeError(f"{step.label} · 未识别到可用按钮，未点击"),
         )
-        before = self.special_click(button)
-        different = changes_portrait(person)
-        if different:
-            self.images.add_change_portrait(step.actor, change_preview(before))
+        self.special_click(button)
         self.wait(0.50)
 
         def changed(f):
-            # 手冢头像保持不变。可怜还要确认原头像已被另一形态替换。
             return manual_command(f) and (
-                not different or match(face(before, slot, 34), face(f, slot)) < 0.76
+                not target or self.images.current_form(f, slot, step.actor) == target
             )
 
         self.wait_party(changed, self.order, timeout=8)
-        self.log(f"{self.images.names[step.actor]} · {form_label(person)}后已核对队伍")
+        self.log(f"{step.label} · 已核对形态和队伍")
 
     def side_skill(self, step):
         if self.order[:3] != step.front:
@@ -644,12 +679,40 @@ class AxisLive:
             )
         raise Recover(f"技能列表多次翻页未生效 · 第 {index} 项 · {self.cfg.input_mode}")
 
-    def skill(self, step):
-        if self.order[:3] != step.front:
+    def action_panel(self, step):
+        if self.order[:3] != step.front or step.actor not in step.front:
             raise RuntimeError("选择技能前排顺序不匹配")
+        ref = self.open_panel(self.order.index(step.actor))
+        want = step.limiter
+        if want is None:
+            return ref
+        initial = limiter_state(ref)
+        if initial is None:
+            self.log(f"{step.label} · 未识别到伤害限制器，跳过开关")
+            return ref
+        label = "ON" if want else "OFF"
+        if initial == want:
+            self.log(f"{step.label} · 伤害限制器已是 {label}")
+            return ref
+
+        def matches(frame, state):
+            return (
+                panel(frame)
+                and similarity(ref[85:345, 15:310], frame[85:345, 15:310]) >= 0.82
+                and limiter_state(frame) is state
+            )
+
+        # 只在当前角色的开关仍为原状态时点击。动画期间不重复切换。
+        self.special_click(lambda frame: LIMITER_POINT if matches(frame, initial) else None)
+        self.wait(0.30)
+        updated = self.wait_party(lambda frame: matches(frame, want), self.order, timeout=6)
+        self.log(f"{step.label} · 已确认伤害限制器 {label}")
+        return updated
+
+    def skill(self, step):
         person = self.doc["team"]["members"][step.actor - 1]
         item = next(v for v in person["skills"] if v["skill"] == step.skill)
-        ref = self.open_panel(self.order.index(step.actor))
+        ref = self.action_panel(step)
         # 两个专属技能由游戏自动切形态。旧队伍没有预览时也能在选技能前补录。
         if changes_portrait(person) and step.name in KAREN_FORMS and change_visible(ref):
             self.images.add_change_portrait(step.actor, change_preview(ref))
@@ -711,26 +774,30 @@ class AxisLive:
                 or self.images.visible_name(image, step.actor, line, names) == step.name
             )
 
-        if (
-            not panel(now)
-            or self.images.order(now) != self.order
-            or not same_form(now)
-            or similarity(ref[85:345, 15:310], now[85:345, 15:310]) < 0.82
-            or similarity(title_strip(f, line), title_strip(now, line)) < 0.87
-        ):
-            raise RuntimeError("技能选择画面已变化")
-        if not usable(now, line):
-            raise RuntimeError(step.name + " 为灰色，未替换技能或开始行动")
-        retry = self.click_checked(
-            ((710, 194), (690, 317), (669, 441))[line - 1],
-            lambda img: (
+        def same_skill(img):
+            return (
                 panel(img)
                 and self.images.order(img) == self.order
-                and usable(img, line)
+                and skill_offset(img) == skill_offset(f)
                 and same_form(img)
                 and similarity(ref[85:345, 15:310], img[85:345, 15:310]) >= 0.82
                 and similarity(title_strip(f, line), title_strip(img, line)) >= 0.87
-            ),
+            )
+
+        if not same_skill(now):
+            raise RuntimeError("技能选择画面已变化")
+        if not usable(now, line):
+            self.wait(0.15)
+            now = self.capture()
+            if not same_skill(now):
+                raise RuntimeError("复核灰色技能时画面已变化")
+            if not usable(now, line):
+                self.log(f"{step.label} · 技能为灰色，改用普攻")
+                return self.choose_default(step, now)
+        x, y = ((710, 194), (690, 317), (669, 441))[line - 1]
+        retry = self.click_checked(
+            (x, y + skill_offset(now)),
+            lambda img: same_skill(img) and usable(img, line),
         )
         self.wait(0.42)
         if step.target:
@@ -742,13 +809,20 @@ class AxisLive:
             if step.enemy:
                 self.select_enemy(step.enemy, current)
 
-    def default_enemy(self, step):
-        if self.order[:3] != step.front:
-            raise RuntimeError("指定攻击目标前队伍已变化")
-        self.open_panel(self.order.index(step.actor))
-        retry = self.click_checked((158, 438), panel)
+    def default_action(self, step):
+        self.choose_default(step, self.action_panel(step))
+
+    def choose_default(self, step, ref):
+        # 原技能的友方选人提示不适用于普攻，双体敌方目标仍然保留。
+        retry = self.click_checked(
+            (158, 438),
+            lambda f: panel(f) and self.images.order(f) == self.order
+            and similarity(ref[85:345, 15:310], f[85:345, 15:310]) >= 0.82,
+        )
         self.wait(0.42)
-        self.select_enemy(step.enemy, self.command(expected=self.order, retry=retry))
+        current = self.command(expected=self.order, retry=retry)
+        if step.enemy:
+            self.select_enemy(step.enemy, current)
 
     def select_enemy(self, number, frame):
         from .spiral_enemies import enemy_bars, marked
@@ -814,7 +888,24 @@ class AxisLive:
         # 局部识别命中时，command_page 已排除选人页，不必每帧全屏 OCR。
         return verify, manual_command if target_page(confirmed) else self.target_closed
 
-    def action_timeout(self):
+    def action_timeout(self, before, frame, *, can_retry):
+        def regions(image):
+            return cv2.vconcat([
+                image[0:96, 130:350], image[410:506, 20:240],
+                image[0:96, -220:], image[544:640, -220:],
+            ])
+
+        path = ROOT / "diagnostics" / "last_axis_action.png"
+        try:
+            path.parent.mkdir(exist_ok=True)
+            comparison = cv2.hconcat([regions(before), regions(frame)])
+            ok, data = cv2.imencode(".png", comparison)
+            if not ok:
+                raise ValueError("无法编码截图")
+            path.write_bytes(data.tobytes())
+            self.log(f"开始行动待复核 · {self.step.label} · 左侧点击前，右侧等待后 · {path}")
+        except (OSError, ValueError, cv2.error) as exc:
+            self.log(f"无法保存行动诊断图 · {exc}")
         if self.cfg.use_mouse:
             hint = "请检查游戏是否在前台且无遮挡。"
         elif self.cfg.restore_cursor:
@@ -822,7 +913,8 @@ class AxisLive:
         else:
             hint = "本机此前的后台消息未能触发操作，建议改用「后台点击复位」。"
         return ActionTimeout(
-            f"已用「{self.cfg.input_mode}」发送「开始行动」，6 秒后无法确认是否生效，未重复提交。{hint}"
+            f"已用「{self.cfg.input_mode}」发送「开始行动」，6 秒后无法确认是否生效，停止补点。{hint}",
+            can_retry=can_retry,
         )
 
     def attack(self, step):
@@ -831,40 +923,82 @@ class AxisLive:
             raise RuntimeError("开始行动前队伍已变化")
         clicks = ClickAttempts()
         while not clicks.exhausted:
+            sent_version = self.version
             try:
                 return self.submit(step, f, clicks)
-            except ActionTimeout:
-                if f[448:474, 90:180].std() < 2:
+            except ActionTimeout as error:
+                if sent_version != self.version or f[448:474, 90:180].std() < 2:
                     raise
                 turn = ocr_turn(f)
                 if not turn:
+                    self.log("无法确认提交前的 TURN，不补点")
                     raise
-                latest = self.wait_frame(command_page, 3)
+
+                current = None
+                stable = error.can_retry
+
+                def check_page(image):
+                    nonlocal stable
+                    matched = manual_command(image)
+                    stable = stable and matched
+                    return matched
+
+                def identify(image):
+                    nonlocal current, stable
+                    current = ocr_turn(image) if self.images.order(image) == self.order else None
+                    stable = stable and current == turn
+                    return current
+
+                loading = Loading(self.log)
+                latest = self.wait_frame(check_page, 5, identity=identify, loading=loading)
+                self.wait()
+                if self.control.version != sent_version:
+                    raise
+                if not step.level and current == turn + 1 == step.advance_to:
+                    self.log(f"连续两帧确认 T{turn} → T{current}，开始行动已生效，不补点")
+                    return
+                if not stable or loading.reported:
+                    self.log(f"行动复核 T{turn} → T{current}，未能确认一直停留在原指令页，不补点")
+                    raise
+                # OCR 期间游戏可能已响应。补点前重新取帧，并核对前排 SP 区域。
+                fresh = self.capture()
+                original = badge(f)
                 if (
-                    ocr_turn(latest) != turn
-                    or self.images.order(latest) != self.order
-                    or read_menu(latest)
-                    or panel(latest)
-                    or badge(latest) != badge(f)
+                    self.version != sent_version
+                    or not manual_command(fresh)
+                    or self.images.order(fresh) != self.order
+                    or original is None or original.queued
+                    or badge(latest) != original or badge(fresh) != original
+                    or not unchanged_digits(latest[448:474, 147:180], fresh[448:474, 147:180], 0.85)
+                    or not same_front_sp(f, fresh)
                 ):
+                    self.log(f"T{turn} 指令页、站位、OD 或前排 SP 未通过一致性检查，不补点")
                     raise
                 if clicks.exhausted:
                     raise Recover(f"开始行动 {clicks.sent} 次仍在 T{turn} 指令页")
                 self.log(
                     f"确认仍在 T{turn}，重试开始行动 {clicks.sent + 1}/{clicks.limit}"
                 )
-                f = latest
+                f = fresh
 
     def start_action(self, before, clicks):
         # 定位被打断时未发按下消息。重新核实当前画面后才允许提交。
-        while not self.click((1175, 590), clicks):
+        waiting = False
+        while True:
+            if isinstance(self.window, BackgroundWindow) and not self.window.cursor_idle():
+                if not waiting:
+                    self.log("开始行动前检测到手动输入，等待鼠标稳定后重新确认指令页")
+                    waiting = True
+            elif self.click((1175, 590), clicks, hold=0.09):
+                return
             self.wait(0.08)
             current = self.command(expected=self.order)
             if (
                 panel(current)
                 or read_menu(current)
                 or badge(current) != badge(before)
-                or similarity(before[445:480, 90:180], current[445:480, 90:180]) < 0.80
+                or not unchanged_digits(before[445:480, 90:180], current[445:480, 90:180], 0.80)
+                or not same_front_sp(before, current)
             ):
                 raise RuntimeError("重新定位期间指令页已变化，未开始行动")
 
@@ -892,8 +1026,30 @@ class AxisLive:
                 self.reserve(f, step.level, grab)
         else:
             self.start_action(f, clicks)
-            # 先看到指令页退出，下一行才等待它再次出现；同一 T 内也不会复用旧页。
-            self.wait_frame(lambda img: not command_page(img), 6, self.action_timeout)
+            self.wait_departure(f)
+
+    def wait_departure(self, before):
+        # 高频局部检测，不在短动画中做全屏 OCR。丢帧后只允许确认推进，禁止补点。
+        end = self.control.active_time() + 6
+        loading = Loading(self.log)
+        last = before
+        previous = None
+        uninterrupted = True
+        while self.control.active_time() < end + (0.35 if previous is not None else 0):
+            image = loading.read(self.capture)
+            if image is not None:
+                last = image
+            if image is None or not command_page(image):
+                uninterrupted = False
+                if image is not None and not (panel(image) or target_page(image) or read_menu(image)):
+                    if previous == self.version:
+                        return
+                    previous = self.version
+                    self.wait(0.045)
+                    continue
+            previous = None
+            self.wait(0.045)
+        raise self.action_timeout(before, last, can_retry=uninterrupted)
 
     def reserve(self, before, level, grab=None):
         tracker = Reservation(bar_light(before))
@@ -954,7 +1110,7 @@ class AxisLive:
                                 f"预约或选档菜单，已点击 {tracker.attempts} 次，未重复提交行动"
                             )
                     elif now - start >= 6.0:
-                        raise self.action_timeout()
+                        raise self.action_timeout(before, f, can_retry=True)
                     # 仍在起始页时不点 OD。给客户端留出处理按键的时间。
                     self.wait(0.01)
                 else:

@@ -24,7 +24,7 @@ from .feedback import (
 
 class InputPort(Protocol):
     def capture(self): ...
-    def click(self, xy): ...
+    def click(self, xy, *, hold: float = ...): ...
     def pickup(self): ...
     def escape(self): ...
 
@@ -55,8 +55,12 @@ class Control:
     def elapsed(self):
         if self.started is None:
             return 0.0
+        return max(0.0, self.active_time() - self.started)
+
+    def active_time(self):
+        """战斗轴单独测试时也可用的计时基准，扣除暂停时间。"""
         end = self.paused_at if self.paused_at is not None else monotonic()
-        return max(0.0, end - self.started - self.paused_seconds)
+        return end - self.paused_seconds
 
     def toggle(self):
         self.version += 1

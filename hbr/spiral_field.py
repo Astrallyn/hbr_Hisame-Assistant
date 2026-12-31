@@ -342,7 +342,6 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
     auto_verified = False
     auto_batch = False
     auto_drops = 0
-    requested = False
     error = "未识别到梦幻螺旋局内画面"
     deadline = control.elapsed() + cfg.timeout
 
@@ -479,23 +478,28 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
                 guard = (545, 250, 915, 301)
                 guarded_send("岔路 · 第一项", (725, 274))
             continue
-        if pickup.reward_seen and auto and scene.kind == "field" and scene.auto == "on":
-            # 返回地图时保留已运行的 AUTO，不能再按初次进入的逻辑关闭它。
-            auto_verified = True
-            if handle_scene:
-                combat.mode_selected = True
-        if pickup.reward_seen and auto and scene.kind == "field" and scene.auto == "off":
-            # 全屏 OCR 期间游戏可能已自行恢复。重新确认再点，避免把 ON 切成 OFF。
+        if auto and scene.kind == "field" and scene.auto in ("off", "on", "menu"):
+            # 全屏 OCR 期间可能已进战、弹出选卡或自行恢复跑图。操作前重读局部。
             from .vision import recognize_line
 
             latest = Loading(driver.log).read(driver.window.capture)
             if latest is None:
                 continue
             state, confidence = recognize_line(latest[40:71, 404:518])
+            expected = "autoon" if scene.auto == "on" else "autooff"
+            if scene.auto == "menu":
+                a, b = frame[42:70, 552:747], latest[42:70, 552:747]
+                if cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0] < 0.80:
+                    continue
             control.wait()
-            if version != control.version or confidence < 0.90 or state != "autooff":
+            if version != control.version or confidence < 0.90 or state != expected:
                 continue
-            driver.log("选卡后已确认跑图 AUTO OFF，恢复设置的跑图模式")
+            if pickup.reward_seen and scene.auto == "off":
+                driver.log("选卡后已确认跑图 AUTO OFF，恢复设置的跑图模式")
+            if pickup.reward_seen and scene.auto == "on":
+                auto_verified = True
+                if handle_scene:
+                    combat.mode_selected = True
         if handle_scene:
             result = handle_scene(scene, frame, screen)
             if result == "done":
@@ -609,21 +613,20 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
                 continue
             elif once:
                 error = "未出现 F 拾取提示，请靠近红雾或黄雾"
+            elif auto and scene.auto in ("off", "menu") and combat.waiting_for_mode(scene.auto):
+                continue
             elif auto and scene.auto == "menu":
                 error = "选择道中模式后未能确认 AUTO ON"
                 if send("跑图 AUTO · " + mode, (596 if mode == "NORMAL" else 711, 55)):
-                    requested = True
+                    combat.requested_mode()
                     auto_verified = False
             elif auto and scene.auto == "off":
                 combat.route_verified = False
-                if requested:
-                    error = "已选道中模式，未能确认 AUTO ON"
-                    continue
                 error = "道中 AUTO 菜单未展开"
                 send("展开跑图 AUTO", (464, 55))
                 auto_verified = False
             elif scene.auto == "on":
-                if not auto_verified and not requested:
+                if not auto_verified and not combat.mode_selected:
                     error = "无法重新选择跑图模式，请先手动关闭跑图 AUTO"
                     send("当前跑图模式未知，先关闭再选择 " + mode, (464, 55))
                     continue
@@ -631,7 +634,7 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
                     driver.log("已确认 AUTO ON")
                     auto_verified = True
                 combat.route_verified = True
-                requested = False
+                combat.reset_route_request()
                 last_action = None
                 error = "局内画面长时间不可见，已停止道中辅助"
                 deadline = control.elapsed() + cfg.battle_timeout

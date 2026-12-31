@@ -18,6 +18,7 @@ for name in [
     "main.pyw",
     "绯雨小助手.exe",
     "labels.json",
+    "release.json",
     "orbs.json",
     "requirements.txt",
     "README.md",
@@ -101,6 +102,7 @@ assert len(catalog()) >= 191
 root = tk.Tk()
 root.withdraw()
 app = App(root)
+assert any(item.tag == sys.argv[1] for item in app.updates.history.values())
 app.show(app.spiral_index)
 root.destroy()
 ocr_engine()

@@ -26,9 +26,9 @@ class ClickAttempts:
     def exhausted(self):
         return self.sent >= self.limit
 
-    def send(self, window, point, log):
+    def send(self, window, point, log, *, hold=None):
         try:
-            result = window.click(point)
+            result = window.click(point) if hold is None else window.click(point, hold=hold)
         except CursorMoved:
             self.limit = INTERRUPTED_ATTEMPTS
             if not self.waiting:

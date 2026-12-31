@@ -7,6 +7,7 @@ import cv2
 
 from .catalog import ROOT
 from .feedback import ClickAttempts
+from .party_read import command_page, panel, target_page
 from .settings import SPIRAL_BATTLES
 from .spiral_order import Rotation
 from .spiral_active import ActiveCards
@@ -18,6 +19,7 @@ from .vision import recognize_line
 AUTO_RETRY_DELAYS = (0.85, 1.25, 1.6)
 AUTO_FINAL_WAIT = 2.0
 AUTO_SAMPLE_GAP = 0.08
+AUTO_HOLD = 0.10
 
 
 def save_auto_error(frame, log):
@@ -25,7 +27,7 @@ def save_auto_error(frame, log):
     path = ROOT / "diagnostics" / f"spiral_auto_{datetime.now():%Y%m%d_%H%M%S_%f}.png"
     try:
         path.parent.mkdir(exist_ok=True)
-        buttons = cv2.vconcat([frame[0:96, 130:350], frame[544:640, 1060:1280]])
+        buttons = cv2.vconcat([frame[0:96, 130:350], frame[544:640, -220:]])
         ok, data = cv2.imencode(".png", buttons)
         if not ok:
             raise ValueError("无法编码截图")
@@ -67,6 +69,20 @@ def battle_auto(frame):
     return None
 
 
+def auto_ready(frame):
+    """已读到战斗 AUTO OFF 时，确认开始行动已亮起，排除进场、遮罩及技能页。"""
+    b, g, r, _ = cv2.mean(frame[544:640, 1100:1240])
+    if r < 150 or b < 115 or r - g < 40 or panel(frame):
+        return False
+    if command_page(frame):
+        return True
+    # 部分窗口的图像采样有偏移，允许文字和按钮底色共同确认。
+    if target_page(frame):
+        return False
+    text, score = recognize_line(frame[567:602, 1100:1240])
+    return text == "开始行动" and score >= 0.92
+
+
 class Combat:
     def __init__(self, driver, skills):
         self.driver, self.skills = driver, skills
@@ -76,6 +92,8 @@ class Combat:
         self.fast_until = 0
         self.supply_seen = False
         self.route_verified = False
+        self.mode_selected = False
+        self.reset_route_request()
         self.route_visible = False
         self.rotation = Rotation(driver.cfg.active_order)
         self.cards = ActiveCards()
@@ -93,6 +111,7 @@ class Combat:
     def returned_to_field(self):
         if getattr(self, "started", None) is not None:
             self.cards.after_battle()
+            self.reset_route_request()
         self.started = None
         self.override = None
         self.chosen = False
@@ -101,15 +120,44 @@ class Combat:
         self.confirmed_auto = None
         self.reset_auto()
 
+    def reset_route_request(self):
+        self.awaiting_auto = None
+        self.mode_attempts = 0
+        self.mode_sample = None
+
+    def requested_mode(self):
+        self.mode_selected = True
+        self.awaiting_auto = self.driver.control.elapsed()
+        self.mode_attempts += 1
+        self.mode_sample = None
+
+    def waiting_for_mode(self, state):
+        """选过模式后只在两帧均确认未开启时重试，避免开关立即被点回 OFF。"""
+        if self.awaiting_auto is None:
+            return False
+        control = self.driver.control
+        stamp = (control.version, state)
+        if control.elapsed() - self.awaiting_auto < 3:
+            return True
+        if self.mode_sample != stamp:
+            self.mode_sample = stamp
+            return True
+        if self.mode_attempts >= 3:
+            raise RuntimeError("已选择跑图模式 3 次，仍未确认 AUTO ON，请检查游戏画面")
+        self.driver.log(f"跑图 AUTO 未开启，重新选择模式 · 第 {self.mode_attempts + 1}/3 次")
+        self.awaiting_auto = None
+        return False
+
     def reset_auto(self):
         self.clicks = ClickAttempts()
+        self.awaiting_command = False
         self.retry_at = 0
         self.auto_target = None
         self.auto_sample = None
 
     def request_auto(self, target, label):
         driver = self.driver
-        if not self.clicks.send(driver.window, (251, 42), driver.log):
+        if not self.clicks.send(driver.window, (251, 42), driver.log, hold=AUTO_HOLD):
             return
         self.auto_target = target
         self.auto_sample = None
@@ -204,21 +252,26 @@ class Combat:
             self.check_battle(kind == "boss")
             self.started = now
         if now - self.started > driver.cfg.battle_timeout:
-            if self.auto_target is not None:
+            if self.auto_target is not None or self.awaiting_command:
                 save_auto_error(frame, driver.log)
+            if self.awaiting_command:
+                raise RuntimeError("等待「开始行动」亮起超时，未在过场中点击战斗 AUTO")
             raise RuntimeError("等待螺旋战斗结束超时")
         label = SPIRAL_BATTLES[kind]
+        # 进场动画中左上角会先显示 OFF。只有开启需要等指令页，关闭仍抢在首回合前。
+        if not active and self.auto_target is True and not self.ready_to_enable(frame, label):
+            return True
+        if active:
+            self.awaiting_command = False
         if self.auto_target is not None and self.waiting_for_auto(
             frame, version, now, active, label
         ):
             return True
         if not self.chosen:
-            from .party_read import command_page
-
             key = "dual" if kind == "boss" else "gold"
             special = driver.cfg.spiral_order.special.get(key)
             # 专用轴先保护首回合，再等敌名及血条出现。只在确认普通战时消耗队列。
-            if special and not active and not command_page(frame):
+            if special and not active and not auto_ready(frame):
                 return True
             if not special or not active:
                 if kind == "mob" and special and is_gold(frame):
@@ -243,8 +296,9 @@ class Combat:
             and driver.cfg.spiral_default(kind).strategy == "AUTO"
         )
         if active != want_auto:
-            # 进战首次接管立即点击。同一场已达标后，单帧识别跳变不反向切换。
-            if self.confirmed_auto == want_auto and not self.stable_auto(
+            if want_auto and not self.ready_to_enable(frame, label):
+                return True
+            if (want_auto or self.confirmed_auto == want_auto) and not self.stable_auto(
                 version, now, active
             ):
                 return True
@@ -266,6 +320,16 @@ class Combat:
         # 已进入战斗后降低轮询频率，换层时仍保留快速检测。
         control.wait(0.12)
         return True
+
+    def ready_to_enable(self, frame, label):
+        if auto_ready(frame):
+            self.awaiting_command = False
+            return True
+        self.auto_sample = None
+        if not self.awaiting_command:
+            self.driver.log(f"{label} · 等待「开始行动」亮起，暂不点击战斗 AUTO")
+        self.awaiting_command = True
+        return False
 
     def run_axis(self, kind, frame):
         from .axis_trial import run_trial

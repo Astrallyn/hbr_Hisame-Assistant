@@ -7,6 +7,59 @@ from .vision import canonical, recognize, recognize_line
 CHANGE_POINT = (645, 57)
 SIDE_POINT = (1174, 443)
 KAREN_FORMS = {"对称·启示": "可怜", "暗夜的杀戮之刃": "可镰"}
+LIMITER_POINT = (1115, 153)
+
+
+def limiter_offset(frame):
+    """限制器上方的分隔线从白点延伸到开关。两种状态的技能均下移 35 像素。"""
+    line = cv2.inRange(frame[144:162, 501:980], (218, 218, 218), (255, 255, 255))
+    if line.mean(axis=1).max() < 210:
+        return 0
+    dot = cv2.inRange(frame[144:161, 460:477], (221, 221, 221), (255, 255, 255))
+    return 35 if cv2.countNonZero(dot) >= 105 else 0
+
+
+def skill_layout(frame):
+    """返回可见技能行数和首行偏移。少于三项时，每少一行向下居中半行。"""
+    base = limiter_offset(frame)
+    # 按横向长边和卡片内部的明暗差判断，不把背景、描述文字或 SP 当成标题。
+    band = frame[base + 130:base + 514, 510:1080]
+    blue = cv2.reduce(band, 1, cv2.REDUCE_AVG, dtype=cv2.CV_32F)[:, 0, 0]
+
+    def edge(y, dy):
+        start = y - 130 - 6
+        return (blue[start:start+13] - blue[start+dy:start+dy+13]).max() >= 55
+
+    def card(top):
+        return edge(top, 6) and edge(top + 102, -6)
+
+    if not edge(146, 6) and not edge(496, -6):
+        if card(208) and card(332):
+            return 2, base + 62
+        if card(270) and not edge(248, -6) and not edge(394, 6):
+            return 1, base + 124
+    return 3, base
+
+
+def skill_offset(frame):
+    return skill_layout(frame)[1]
+
+
+def limiter_state(frame):
+    """文字与底色相符才认定开关状态，缺失或过渡帧返回 None。"""
+    if not limiter_offset(frame):
+        return None
+    text, confidence = recognize_line(frame[139:167, 1035:1194])
+    if confidence < 0.90 or text not in ("伤害限制器on", "伤害限制器off"):
+        return None
+    enabled = text.endswith("on")
+    for x in (1012, 1191):
+        b, g, r, _ = cv2.mean(frame[146:159, x:x+22])
+        if enabled and not (g > 135 and min(b, g) > r + 35):
+            return None
+        if not enabled and not (g < 125 and b > g + 10):
+            return None
+    return enabled
 
 
 def changes_portrait(person):

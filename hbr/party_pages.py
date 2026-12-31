@@ -20,11 +20,13 @@ from .party_read import (
     similarity,
 )
 from .party_data import assemble, TEAMS
-from .axis_special import change_preview, change_visible, ghost_point
+from .axis_special import change_preview, change_visible, ghost_point, skill_layout, skill_offset
 from .skill_elements import badge_strip, element
 from .window import pressed
 from time import monotonic
 from datetime import datetime
+
+PORTRAIT_HOLD = 0.10
 
 
 class Key(c.Structure):
@@ -48,10 +50,12 @@ def arrow(release):
 
 
 def selected_line(frame):
-    if similarity(template("ring"), frame[166:226, 399:427]) > 0.60:
+    count, offset = skill_layout(frame)
+    if similarity(template("ring"), frame[166+offset:226+offset, 399:427]) > 0.60:
         return 1
     scores = []
-    for x, y in ((1237, 196), (1215, 320), (1192, 443)):
+    for x, y in ((1237, 196), (1215, 320), (1192, 443))[:count]:
+        y += offset
         patch = frame[y - 35 : y + 35, x - 12 : x + 12]
         scores.append(
             int(
@@ -67,11 +71,13 @@ def selected_line(frame):
 
 def title_strip(frame, line):
     x, y = ((467, 173), (446, 297), (425, 421))[line - 1]
+    y += skill_offset(frame)
     return frame[y - 17 : y + 17, x - 6 : x + 380]
 
 
 def switch_icon(frame, line, icon):
     x, y = ((1227, 197), (1205, 321), (1183, 445))[line - 1]
+    y += skill_offset(frame)
     area = frame[y - 40 : y + 40, x - 46 : x + 39]
     _, score, _, (dx, dy) = cv2.minMaxLoc(
         cv2.matchTemplate(area, icon, cv2.TM_CCOEFF_NORMED)
@@ -104,9 +110,10 @@ def scan_focus(frame):
             return FORM_FOCUS
     # 普攻和技能均有弧形光圈。光圈可能被技能切换图标遮住。
     default = max(ring_score(frame, 58, 432), ring_score(frame, 257, 432, True))
+    count, offset = skill_layout(frame)
     scores = [
-        ring_score(frame, x, y, True)
-        for x, y in ((1237, 196), (1215, 320), (1192, 443))
+        ring_score(frame, x, y + offset, True)
+        for x, y in ((1237, 196), (1215, 320), (1192, 443))[:count]
     ]
     if default >= 0.56 and max(scores) < 0.65:
         return 0
@@ -123,7 +130,10 @@ def title_matches(frame, line, reference, old_line):
 
 
 def same_page(frame, reference):
-    return all(title_matches(frame, k, reference, k) for k in (1, 2, 3))
+    layout = skill_layout(frame)
+    return layout == skill_layout(reference) and all(
+        title_matches(frame, k, reference, k) for k in range(1, layout[0] + 1)
+    )
 
 
 def default_restored(first, before, frame):
@@ -212,8 +222,9 @@ def scan(
         return f
 
     def wait_panel(n, reference, *, opening=False):
-        # 等候面板出现或动画结束。等待期间不重复点击头像、不发送方向键。
+        # 仅当打开面板超时，且连续两帧确认仍为同一队伍的指令页时补点一次。
         deadline = monotonic() + (3.0 if opening else 1.2)
+        retried = False
         while True:
             f = check()
             visible = panel(f)
@@ -224,6 +235,19 @@ def scan(
             if visible and matched:
                 return f
             if monotonic() >= deadline:
+                if opening and not retried and not visible and matched and command_page(f):
+                    sleep(0.15)
+                    f = check()
+                    visible = panel(f)
+                    if visible and row(f, reference):
+                        return f
+                    if not visible and command_page(f) and row(f, reference):
+                        retried = True
+                        log(f"第 {n} 位头像点击后仍在指令页，重新点击一次")
+                        win.click(SLOTS[(n - 1) % 3], hold=PORTRAIT_HOLD)
+                        sleep(0.9)
+                        deadline = monotonic() + 3.0
+                        continue
                 break
             sleep(0.12)
         base = f"scan{n}_panel_failed"
@@ -340,9 +364,22 @@ def scan(
 
     def traverse(n, ref):
         first = wait_panel(n, ref)
-        if scan_focus(first) not in (0, None):
+        count, _ = skill_layout(first)
+        if count == 3 and scan_focus(first) not in (0, None):
             raise RuntimeError("未从默认行动开始")
         save(first[410:454, 92:225], f"scan{n}_default")
+        if count < 3:
+            # 一、二项列表已完整显示，无需用方向键循环回普攻。
+            sleep(0.12)
+            for line in range(1, count + 1):
+                pic = wait_panel(n, ref)
+                if not same_page(pic, first):
+                    raise RuntimeError(f"第 {n} 位短技能列表未稳定，请重试")
+                base = f"scan{n}_{line:02}"
+                save(title_strip(pic, line), base)
+                read_switch(n, pic, line, base, ref)
+            log(f"角色 {n} 已直接读取全部 {count} 项技能")
+            return count
         for line in (1, 2, 3):
             read_switch(n, wait_panel(n, ref), line, f"scan{n}_{line:02}", ref)
         j = 0
@@ -373,7 +410,7 @@ def scan(
             if not (row(before, orig) if n < 4 else exchanged(before, orig, slot)):
                 raise RuntimeError("交换前的队列不符")
             avatars[n - 1] = face(before, slot, 34).copy()
-            win.click(SLOTS[slot])
+            win.click(SLOTS[slot], hold=PORTRAIT_HOLD)
             sleep(0.9)
             ref = wait_panel(n, before, opening=True)
             if change_visible(ref):
@@ -381,7 +418,7 @@ def scan(
                 log(f"第 {n} 位 · 发现 CHANGE，已记录形态预览")
             counts[n - 1] = traverse(n, ref)
             wait_panel(n, ref)
-            win.click(SLOTS[slot + 3])
+            win.click(SLOTS[slot + 3], hold=PORTRAIT_HOLD)
             sleep(1.1)
             after = normal()
             if not (exchanged(after, orig, slot) if n < 4 else row(after, orig)):

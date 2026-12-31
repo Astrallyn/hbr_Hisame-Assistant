@@ -1,6 +1,7 @@
-"""战斗轴的技能页定位。用已读取的技能标题核对当前三行。"""
+"""战斗轴的技能页定位。用已读取的技能标题核对当前可见行。"""
 
 from .party_pages import scan_focus, title_strip
+from .axis_special import skill_layout
 from .party_read import similarity
 
 
@@ -22,30 +23,38 @@ def paging_note(cfg):
 def locate(images, frame, person, item):
     """已打开的列表可以在任意位置，目标形态未切换时也要定位到同一行。"""
     actor = person["slot"]
+    count, _ = skill_layout(frame)
+    lines = range(1, count + 1)
+    if count != min(3, len(person["skills"])):
+        raise RuntimeError("当前技能行数与读取结果不符，请重新读取队伍")
     titles = {
         form["name"]: skill["index"]
         for skill in person["skills"]
         for form in skill["forms"]
     }
     rows = [
-        images.visible_name(frame, actor, line, titles, ocr=False) for line in (1, 2, 3)
+        images.visible_name(frame, actor, line, titles, ocr=False) for line in lines
     ]
     offsets = {titles[name] - line for line, name in enumerate(rows, 1) if name}
     if len(offsets) > 1:
         raise RuntimeError("技能列表顺序与读取结果不符，请重新读取队伍")
     if offsets:
         line = item["index"] - offsets.pop()
-        if not 1 <= line <= 3:
+        if line not in lines:
+            if count < 3:
+                raise RuntimeError("当前短技能列表与读取顺序不符，请重新读取队伍")
             return None
         name = rows[line - 1] or images.visible_name(frame, actor, line, titles)
         if name and titles[name] == item["index"]:
             return line, name
         raise RuntimeError(f"未确认第 {item['index']} 项技能标题，停止选择")
     # 画面偏移、灰色字体或相近的名称使模板分数不足时再使用 OCR。
-    for line in (1, 2, 3):
+    for line in lines:
         name = images.visible_name(frame, actor, line, titles)
         if name and titles[name] == item["index"]:
             return line, name
+    if count < 3:
+        raise RuntimeError(f"未确认第 {item['index']} 项技能标题，短列表无需翻页")
     return None
 
 
@@ -57,5 +66,5 @@ def moved(before, after):
         return True
     return any(
         similarity(title_strip(before, line), title_strip(after, line)) < 0.94
-        for line in (1, 2, 3)
+        for line in range(1, skill_layout(after)[0] + 1)
     )

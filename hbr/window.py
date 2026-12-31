@@ -79,6 +79,10 @@ def windows():
     return found
 
 
+class CaptureError(RuntimeError):
+    """窗口仍有效，但本次 PrintWindow 或像素复制失败。"""
+
+
 class GameWindow:
     def __init__(self, title):
         choices = [h for h, t in windows() if t == title]
@@ -122,6 +126,15 @@ class GameWindow:
         return np.asarray(image.convert("RGB"))[:, :, ::-1].copy()
 
     def capture(self):
+        for attempt in range(3):
+            try:
+                return self._capture_once()
+            except CaptureError:
+                if attempt == 2:
+                    raise
+                sleep(0.08 * (attempt + 1))
+
+    def _capture_once(self):
         import numpy as np
 
         self.check()
@@ -145,7 +158,7 @@ class GameWindow:
             header = (c.c_int32 * 10)(40, width, -height, (32 << 16) | 1)
             frame = np.empty((height, width, 4), dtype=np.uint8)
             if not ok or pixels(mem, bmp, 0, height, frame.ctypes.data, header, 0) != height:
-                raise RuntimeError("后台截取失败，客户端可能不支持 PrintWindow")
+                raise CaptureError("后台截取失败，客户端可能不支持 PrintWindow")
             bgr = frame[:, :, :3].copy()
             return nonblank(bgr)
         finally:
@@ -160,7 +173,7 @@ class GameWindow:
         if not send(self.hwnd, message, key, param):
             raise c.WinError(c.get_last_error())
 
-    def click(self, xy):
+    def click(self, xy, *, hold=0.055):
         self.check()
         x, y = xy
         if not (0 <= x < SIZE[0] and 0 <= y < SIZE[1]):
@@ -168,8 +181,11 @@ class GameWindow:
         point = (int(y) << 16) | int(x)
         self.post(0x200, 0, point)
         self.post(0x201, 1, point)
-        sleep(0.055)
-        self.post(0x202, 0, point)
+        try:
+            sleep(hold)
+        finally:
+            if pid_of(self.hwnd) == self.pid:
+                self.post(0x202, 0, point)
 
     def pickup(self):
         self.check()

@@ -6,7 +6,7 @@ from copy import deepcopy
 from .catalog import ROOT, read_json, write_json
 from .settings import Action, validate_axis
 from .skill_elements import display_names
-from .axis_special import can_change
+from .axis_special import can_change, changes_portrait
 
 LIBRARY = ROOT / "axes"
 MAX_SIDE_USES = 99
@@ -200,11 +200,15 @@ def change_actor(doc, index, pos, n):
         if n and n in slots:
             break
         if i != index and (
-            not n or prev in row.get("changes", []) or any(m["actor"] == prev for m in row["moves"])
+            not n or prev in row.get("changes", []) or str(prev) in row.get("limiters", {})
+            or str(prev) in row.get("form_targets", {})
+            or any(m["actor"] == prev for m in row["moves"])
         ):
             break
         if prev in row.get("changes", []):
             row["changes"].remove(prev)
+        row.get("limiters", {}).pop(str(prev), None)
+        row.get("form_targets", {}).pop(str(prev), None)
         set_move(row, prev)
         slots[pos] = n
 
@@ -270,10 +274,24 @@ def validate(doc, db, *, allow_pending_target=False):
             or len(set(changes)) != len(changes)
         ):
             raise ValueError(f"第 {turn} 行切换形态的角色无效或重复")
+        forms = row.get("form_targets", {})
+        if not isinstance(forms, dict) or any(
+            key not in {str(n) for n in selected}
+            or int(key) in changes or not changes_portrait(member(doc, int(key)))
+            or type(value) is not int or value not in (1, 2)
+            for key, value in forms.items()
+        ):
+            raise ValueError(f"第 {turn} 行可怜的目标头像无效或与切换操作重复")
         # 早期轴使用勾选框，False/True 分别沿用 0/1 次。
         uses = row.get("side_skill", 0)
         if type(uses) not in (int, bool) or not 0 <= uses <= MAX_SIDE_USES:
             raise ValueError(f"第 {turn} 行右侧 Alt 技能次数应为 0 至 {MAX_SIDE_USES} 的整数")
+        limiters = row.get("limiters", {})
+        if not isinstance(limiters, dict) or any(
+            key not in {str(n) for n in selected} or type(value) is not bool
+            for key, value in limiters.items()
+        ):
+            raise ValueError(f"第 {turn} 行伤害限制器设置无效")
         targets = row.get("enemies", {})
         if not isinstance(targets, dict) or any(
             not doc.get("dual") or k not in {str(a) for a in selected}

@@ -53,8 +53,6 @@ class Trip(Combat):
         self.done = self.side = self.steps = 0
         self.last_stop = -2
         self.since = driver.control.elapsed()
-        self.awaiting_auto = None
-        self.mode_selected = False
         super().__init__(driver, skills)
         # deploy 已确认局内画面。
         self.armed = True
@@ -65,7 +63,6 @@ class Trip(Combat):
             self.driver.log(f"已返回迷宫 · 本局 {self.done}/{self.total} 战")
             self.since = self.driver.control.elapsed()
             self.steps = 0
-            self.awaiting_auto = None
         super().returned_to_field()
 
     def check_battle(self, boss):
@@ -165,7 +162,7 @@ class Trip(Combat):
         elif not self.side:
             self.side = exit_side(frame) or arrow_side(frame)
         if self.must_stop():
-            self.awaiting_auto = None
+            self.reset_route_request()
             self.route_verified = False
             if scene.auto == "on":
                 if d.control.elapsed() - self.last_stop > 0.8:
@@ -184,25 +181,24 @@ class Trip(Combat):
             else:
                 self.extra(frame)
             return "handled"
+        if scene.auto in ("off", "menu") and self.waiting_for_mode(scene.auto):
+            return "handled"
         if scene.auto == "on":
             if not self.mode_selected:
                 self.actions.click("先关闭原有跑图 AUTO，重新选择模式", (464, 55))
                 return "handled"
             self.route_verified = True
-            self.awaiting_auto = self.actions.last = None
+            self.reset_route_request()
+            self.actions.last = None
         elif scene.auto == "off":
             self.route_verified = False
-            if self.awaiting_auto is None:
-                self.actions.click("展开跑图选项", (464, 55))
-            elif d.control.elapsed() - self.awaiting_auto > 5:
-                raise RuntimeError("选择跑图模式后未确认 AUTO ON")
+            self.actions.click("展开跑图选项", (464, 55))
         elif scene.auto == "menu":
             mode = d.cfg.spiral_mob_auto
             if self.actions.click(
                 "跑图 " + mode, (596 if mode == "NORMAL" else 711, 55)
             ):
-                self.mode_selected = True
-                self.awaiting_auto = d.control.elapsed()
+                self.requested_mode()
         return "handled"
 
 

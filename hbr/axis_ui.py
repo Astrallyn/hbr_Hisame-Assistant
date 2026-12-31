@@ -312,14 +312,15 @@ class AxisEditor:
             self.populate()
             messagebox.showerror("打开失败", str(e))
 
-    def photo(self, team, m, size):
+    def photo(self, team, m, size, *, alternate=False):
         k = team["key"]
         if (
             not re.fullmatch("[A-Za-z0-9_-]+", k)
             or m["avatar"] != f"{m['slot']}_avatar.png"
         ):
             raise ValueError("头像路径不正确")
-        with Image.open(party_data.TEAMS / k / m["avatar"]) as src:
+        filename = f"{m['slot']}_change.png" if alternate else m["avatar"]
+        with Image.open(party_data.TEAMS / k / filename) as src:
             im = src.convert("RGB").resize(
                 (px(size), px(size)), Image.Resampling.LANCZOS
             )
@@ -336,6 +337,15 @@ class AxisEditor:
             for sz in (54, 30)
         }
         self.images = images
+        self.form_images = {}
+        for person in team["members"]:
+            actor = person["slot"]
+            if changes_portrait(person) and (
+                party_data.TEAMS / team["key"] / f"{actor}_change.png"
+            ).is_file():
+                self.form_images[actor] = (
+                    images[actor, 30], self.photo(team, person, 30, alternate=True)
+                )
         self.doc, self.path = doc, path
         self.name.set(doc["name"])
         self.dirty = False
@@ -540,6 +550,9 @@ class AxisEditor:
         count.bind("<MouseWheel>", lambda _: "break")
 
     def change_field(self, cell, row, actor):
+        if changes_portrait(store.member(self.doc, actor)):
+            self.portrait_field(cell, row, actor)
+            return
         active = tk.BooleanVar(cell, value=actor in row.get("changes", []))
 
         def toggle():
@@ -556,6 +569,40 @@ class AxisEditor:
             font=font(9, True), fg=TEAL, bg=cell.cget("bg"), activebackground=CARD,
             selectcolor=CARD, cursor="hand2",
         ).pack()
+
+    def portrait_field(self, cell, row, actor):
+        key = str(actor)
+        legacy = actor in row.get("changes", [])
+        current = row.get("form_targets", {}).get(key, 0)
+        choices = frame(cell)
+        choices.pack(fill="x", pady=px(2))
+        label(choices, "目标形态", 9, TEAL).pack(side="left")
+
+        def choose(target):
+            if actor in row.get("changes", []):
+                row["changes"].remove(actor)
+            if target:
+                row.setdefault("form_targets", {})[key] = target
+            else:
+                row.get("form_targets", {}).pop(key, None)
+            self.changed()
+            self.render()
+
+        portraits = self.form_images.get(actor, ())
+        for index, icon in enumerate((None, *portraits)):
+            selected = not legacy and current == index
+            b = button(
+                choices, "保持" if not index else str(index), lambda n=index: choose(n),
+                "primary" if selected else "normal",
+            )
+            b.config(font=font(9, selected), padx=px(4), pady=px(2))
+            if icon:
+                b.config(image=icon, compound="left")
+            b.pack(side="left", padx=(px(3), 0))
+        if not portraits:
+            label(cell, "缺少形态头像，请重新读取队伍", 8, MUTED).pack()
+        elif legacy:
+            label(cell, "旧轴请重选目标形态", 9, TEAL, True).pack()
 
     def show_people(self, i, pos, w):
         event = tk.Event()
@@ -642,6 +689,29 @@ class AxisEditor:
         self.changed()
         self.render()
 
+    def limiter_field(self, cell, row, actor):
+        key = str(actor)
+        field = frame(cell)
+        field.pack(fill="x", padx=(0, px(5)), pady=(px(3), 0))
+        label(field, "伤害限制器", 9, TEAL).pack(side="left", padx=(0, px(4)))
+        box = ttk.Combobox(
+            field, width=4, font=font(9), style="Axis.TCombobox",
+            state="readonly", values=("保持", "开启", "关闭"),
+        )
+        box.pack(side="left", fill="x", expand=True)
+        box.current((None, True, False).index(row.get("limiters", {}).get(key)))
+
+        def choose(event):
+            index = box.current()
+            if index in (1, 2):
+                row.setdefault("limiters", {})[key] = index == 1
+            else:
+                row.get("limiters", {}).pop(key, None)
+            self.changed()
+
+        box.bind("<<ComboboxSelected>>", choose)
+        box.bind("<MouseWheel>", lambda e: "break")
+
     def target_field(self, cell, row, move, actor):
         enemy = self.doc.get("dual") and (
             self.db[move["skill"]]["target_type"] == "Single" if move else store.is_default(row, actor)
@@ -651,9 +721,11 @@ class AxisEditor:
             if move
             else ()
         )
+        if not slots and not enemy:
+            return
         field = frame(cell)
         field.pack(fill="x", padx=(0, px(5)), pady=(px(3), 0))
-        label(field, "敌方" if enemy else "目标", 9, TEAL if slots or enemy else MUTED).pack(
+        label(field, "敌方" if enemy else "目标", 9, TEAL).pack(
             side="left", padx=(0, px(5))
         )
         box = ttk.Combobox(
@@ -661,7 +733,7 @@ class AxisEditor:
             width=5,
             font=font(9),
             style="Axis.TCombobox",
-            state="readonly" if slots or enemy else "disabled",
+            state="readonly",
             values=["默认", "1 · 左", "2 · 右"] if enemy else ["", *(store.member(self.doc, n)["character"] for n in slots)],
         )
         box.pack(side="left", fill="x", expand=True)
@@ -679,8 +751,6 @@ class AxisEditor:
                 self.changed()
 
             box.bind("<<ComboboxSelected>>", choose_enemy)
-            return
-        if not slots:
             return
         ids = (0, *slots)
         box.current(ids.index(move["target"]))
@@ -749,6 +819,7 @@ class AxisEditor:
                 if can_change(person):
                     self.change_field(cell, row, actor)
                 self.target_field(cell, row, move, actor)
+                self.limiter_field(cell, row, actor)
                 for w in (cell, top, bottom):
                     w.config(cursor="hand2")
                     w.bind("<Button-1>", lambda e, t=i, k=pos: self.popup(e, t, k))

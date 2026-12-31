@@ -96,11 +96,13 @@ class Preferences:
         )
         self.notices.pack(anchor="w", pady=(px(8), px(4)))
         help_text = (
-            "关闭后停止自动检查和新版本提醒，仍可手动检查更新。"
+            "每个版本只自动弹窗一次。关闭后仍可手动检查和查看公告。"
             if self.updates
             else "当前版本未配置更新渠道，检查更新和公告已停用。"
         )
         label(panel, help_text, 9, MUTED).pack(fill="x")
+        if self.updates:
+            label(panel, textvariable=self.updates.status, size=9, color=TEAL).pack(fill="x")
         frame(panel, LINE, height=1).pack(fill="x", pady=px(14))
         footer = frame(panel)
         footer.pack(fill="x")

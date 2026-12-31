@@ -86,6 +86,19 @@ class BattleImages:
         """选人时其他不可选头像可能被遮盖，只核对目标本人。"""
         return self.portrait(frame, slot)[0] == actor
 
+    def current_form(self, frame, slot, actor):
+        """按读取队伍时的头像及 CHANGE 预览判定，不能从回合数推测。"""
+        variants = self.portraits[actor - 1]
+        if len(variants) < 2:
+            raise RuntimeError("缺少可怜的第二个头像，请重新读取队伍并核对 CHANGE 预览")
+        patch = face(frame, slot)
+        if patch.std(axis=(0, 1)).max() < 2:
+            return None
+        a, b = (match(pair[int(slot >= 3)], patch) for pair in variants[:2])
+        if max(a, b) < MIN_FACE_SCORE or abs(a - b) < MIN_FACE_GAP:
+            return None
+        return 1 if a > b else 2
+
     def identify(self, frame, expected=None):
         """严格识别六人顺序，返回首个无法确认的位置和原因。"""
         order = []
