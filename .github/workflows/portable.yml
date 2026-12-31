@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [release.json, .github/workflows/portable.yml]
+    paths: [release.json, .github/workflows/portable.yml, launcher/portable.py, launcher/windows-constraints.txt]
 
 permissions:
   contents: read

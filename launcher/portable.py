@@ -105,7 +105,16 @@ app.show(app.spiral_index)
 root.destroy()
 ocr_engine()
 """
-subprocess.run(["runtime/python.exe", "-B", "-c", check, tag], cwd=out, check=True)
+subprocess.run(
+    [str((runtime / "python.exe").resolve()), "-B", "-c", check, tag],
+    cwd=out,
+    env=dict(
+        os.environ,
+        TCL_LIBRARY=str((runtime / "tcl/tcl8.6").resolve()),
+        TK_LIBRARY=str((runtime / "tcl/tk8.6").resolve()),
+    ),
+    check=True,
+)
 with zipfile.ZipFile(
     f"Hisame-Assistant-{tag}-win-x64.zip", "x", zipfile.ZIP_DEFLATED, compresslevel=4
 ) as z:
