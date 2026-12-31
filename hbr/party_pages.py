@@ -152,6 +152,20 @@ def default_restored(first, before, frame):
     return False
 
 
+def default_ring_transition(before, frame):
+    """同一页从末行回到默认行动。亮色立绘可能使光圈的绝对分数偏低。"""
+    if scan_focus(before) != 3:
+        return False
+    bottom = (1192, 443 + skill_offset(before), True)
+    if ring_score(before, *bottom) - ring_score(frame, *bottom) < 0.30:
+        return False
+    # 通常攻击、指挥行动等共用按钮。两侧都须新出现光圈，排除单侧特效。
+    return all(
+        ring_score(frame, x, 432, right) - ring_score(before, x, 432, right) >= 0.20
+        for x, right in ((58, False), (257, True))
+    )
+
+
 def scan_step(first, before, frame, count, focus):
     """返回可见行或 FORM_FOCUS，0 表示默认行动，None 表示继续观测。"""
     if focus == FORM_FOCUS:
@@ -165,9 +179,12 @@ def scan_step(first, before, frame, count, focus):
         at_top = same_page(frame, first)
         if count > 3 and at_top and not same_page(before, first):
             return 0
-        if (at_top or same_page(frame, before)) and (
+        unchanged = same_page(frame, before)
+        if (at_top or unchanged) and (
             focus == 0 or default_restored(first, before, frame)
         ):
+            return 0
+        if count >= 3 and unchanged and default_ring_transition(before, frame):
             return 0
     if count < 3 and same_page(frame, before):
         if focus == count + 1:
