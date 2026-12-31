@@ -9,6 +9,7 @@ from .vision import Detector, required, Screen
 from .axis_plan import AxisStep
 from .skirmish_cycle import BATTLES_PER_CYCLE, EarlyReturn, RoundScore, check_return
 from .settings import MODES
+from .spiral_team import ReadTraits, SpiralFight, SpiralTeam
 from .entry_timing import EntryFrame, ENTRY_KEYS, POLL_SECONDS, after_click
 from .feedback import (
     Loading,
@@ -24,6 +25,7 @@ from .feedback import (
 class InputPort(Protocol):
     def capture(self): ...
     def click(self, xy): ...
+    def pickup(self): ...
     def escape(self): ...
 
 
@@ -133,7 +135,7 @@ class Live:
         self.window = window
         self.entry_frame = None
         self.detector = detector or Detector(cfg, skills)
-        if cfg.strategy == "战斗轴" and cfg.axis_doc:
+        if not cfg.is_spiral and cfg.strategy == "战斗轴" and cfg.axis_doc:
             from .axis_live import AxisLive
 
             self.axis_driver = AxisLive(self)
@@ -202,7 +204,8 @@ class Live:
                     screen.warning or "检测到资源不足、购买、失败或网络提示，已停止"
                 )
             if (
-                self.cfg.strategy == "战斗轴"
+                not self.cfg.is_spiral
+                and self.cfg.strategy == "战斗轴"
                 and step.battle
                 and screen.get("auto_on") is not None
             ):
@@ -330,6 +333,7 @@ class Live:
                     key == "drill_deploy"
                     or (
                         key == "deploy"
+                        and not self.cfg.is_spiral
                         and self.cfg.axis_doc
                         and self.cfg.strategy == "战斗轴"
                     )
@@ -492,9 +496,50 @@ class Rehearsal:
         return key
 
 
-def run(cfg, skills, control, log, progress, live=False, hooks=Hooks()):
+def spiral_fight(cfg, kind, skills, control, log, hooks, driver, members, override=None):
+    """每场重新绑定对应轴，保留同一个游戏窗口和暂停、停止信号。"""
+    single = cfg.for_spiral_battle(kind, override)
+    if isinstance(driver, Live):
+        if single.axis_doc:
+            from . import axis_store, party_data
+
+            team = single.axis_doc["team"]
+            if members and tuple(m["character"] for m in team["members"]) != members:
+                raise ValueError("战斗轴与梦幻螺旋扫描编队不一致")
+            if not axis_store.same_team(team, party_data.current(spiral=True)):
+                raise ValueError("战斗轴与最近读取的角色或技能不一致")
+        driver = Live(single, skills, control, log, window=driver.window)
+    actions = hooks.fight(single, skills)
+    answer = None
+    while True:
+        control.wait()
+        try:
+            action = actions.send(answer)
+        except StopIteration as end:
+            return end.value
+        log(action.label)
+        answer = driver.execute(action)
+
+
+def run(
+    cfg,
+    skills,
+    control,
+    log,
+    progress,
+    live=False,
+    hooks=Hooks(),
+    *,
+    spiral_members=(),
+    on_traits=None,
+):
     cfg.validate(skills)
     hooks.ensure_ready(cfg)
+    tracker = (
+        SpiralTeam(cfg.title, spiral_members)
+        if live and cfg.is_spiral and spiral_members
+        else None
+    )
     if live and cfg.schedule:
         start = next_time(cfg.schedule, datetime.now())
         log("已预约 " + start.strftime("%m-%d %H:%M") + "，请保持程序运行")
@@ -509,9 +554,11 @@ def run(cfg, skills, control, log, progress, live=False, hooks=Hooks()):
     control.paused_seconds = 0.0
     control.battle_count = 0
     completed = 0
+    rotation = None
 
     def record(index, total, *, early=False):
-        nonlocal completed
+        nonlocal completed, rotation
+        rotation = None
         completed = index
         if cfg.is_skirmish:
             note = f"已返回演习难度页 · 完成第 {index} 轮"
@@ -558,7 +605,33 @@ def run(cfg, skills, control, log, progress, live=False, hooks=Hooks()):
                 except StopIteration:
                     return completed
                 log(step.label)
-                answer = driver.execute(step)
+                if cfg.is_spiral and isinstance(step, SpiralFight):
+                    from .spiral_order import Rotation
+                    if rotation is None:
+                        rotation = Rotation(cfg.active_order)
+                    answer = spiral_fight(
+                        cfg,
+                        step.kind,
+                        skills,
+                        control,
+                        log,
+                        hooks,
+                        driver,
+                        tracker.members if tracker else (),
+                        rotation.next_axis(step.kind, step.active_cards, log),
+                    )
+                elif cfg.is_spiral and isinstance(step, ReadTraits):
+                    answer = ()
+                    if tracker and hooks.spiral_read_traits:
+                        pairs = hooks.spiral_read_traits(
+                            driver.window.capture(), tracker.members
+                        )
+                        gains = tracker.record(completed + 1, pairs)
+                        answer = tuple((slot, aid) for _, slot, aid in gains)
+                        if answer and on_traits:
+                            on_traits((completed + 1, answer))
+                else:
+                    answer = driver.execute(step)
         except EarlyReturn:
             if not (live and cfg.is_skirmish and control.ticket_multiplier):
                 raise RuntimeError("未确认遭遇战进场，本轮未计数") from None

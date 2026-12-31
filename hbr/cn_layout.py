@@ -59,8 +59,23 @@ class ClientLayout:
             self.hits.pop("home", None)
             if self.one("光球BOSS", 935, 475, 1130, 570):
                 self.put("orb_menu", (1029, 475))
-        if self.one("强化/养成", 805, 620, 960, 695) and self.one("战斗", 940, 610, 1060, 690):
-            self.put("home", (889, 641))
+        enhance = self.one("强化/养成", 805, 620, 960, 695)
+        battle = self.one("战斗", 940, 610, 1095, 695)
+        if enhance and battle:
+            self.put("home", (enhance[0], 641))
+            self.hits["battle_menu"] = (battle[0], 641)
+        # 新版强化页中光球已移到最下方，废域仍需与其他迷宫入口消歧。
+        if self.one("ENHANCE", 520, 98, 780, 168) or self.one("宝石棱镜战", 820, 420, 1070, 493):
+            orb = self.one("光球BOSS", 835, 575, 1090, 665)
+            if orb:
+                self.put("orb_menu", orb)
+            dungeon = self.one("废域", 830, 285, 1030, 380)
+            if dungeon:
+                self.hits["dungeon"] = dungeon
+        if self.one("废域", 75, 12, 230, 70):
+            self.put("spiral_gate", self.one("梦幻螺旋", 60, 145, 1220, 360))
+        if self.one("梦幻螺旋", 75, 10, 330, 80) and self.one("附加效果一览", 900, 10, 1200, 95):
+            self.hits["spiral_floors"] = (170, 40)
         # 相邻罗马数字在 OCR 中易混淆，要求同一行出现至少三个分组才按栏位定位。
         tabs = [p for w, p in self.words if w.startswith("光球boss") and 105 <= p[1] <= 150]
         if len(tabs) >= 3 and (

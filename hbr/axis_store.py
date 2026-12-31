@@ -5,8 +5,13 @@ from uuid import uuid4
 from copy import deepcopy
 from .catalog import ROOT, read_json, write_json
 from .settings import Action, validate_axis
+from .skill_elements import display_names
 
 LIBRARY = ROOT / "axes"
+
+
+def library(kind=None):
+    return LIBRARY / "spiral" / kind if kind else LIBRARY
 
 
 def blank(front=(0, 0, 0)):
@@ -210,6 +215,7 @@ def is_default(row, n):
 
 
 def set_move(row, n, sid="", name="", target=0):
+    row.get("enemies", {}).pop(str(n), None)
     if n in row.get("defaults", []):
         row["defaults"].remove(n)
     old = next(
@@ -230,6 +236,8 @@ def target_slots(kind, actor):
 
 
 def validate(doc, db, *, allow_pending_target=False):
+    if type(doc.get("dual", False)) is not bool:
+        raise ValueError("双体设置无效")
     if doc["version"] != 2 or not 1 <= len(doc["turns"]) <= 99:
         raise ValueError("战斗轴需要 1 至 99 回合")
     sync_od(doc["turns"])
@@ -246,6 +254,13 @@ def validate(doc, db, *, allow_pending_target=False):
         ):
             raise ValueError(f"第 {turn} 行前排位置有误")
         defaults = row.get("defaults", [])
+        targets = row.get("enemies", {})
+        if not isinstance(targets, dict) or any(
+            not doc.get("dual") or k not in {str(a) for a in selected}
+            or type(v) is not int or v not in (1, 2)
+            for k, v in targets.items()
+        ):
+            raise ValueError(f"第 {turn} 行的敌方目标无效")
         seen = set(defaults)
         if len(seen) != len(defaults) or not seen.issubset(selected):
             raise ValueError(f"第 {turn} 行默认行动有误")
@@ -262,9 +277,11 @@ def validate(doc, db, *, allow_pending_target=False):
             ):
                 raise ValueError(f"T{turn} 的技能与读取结果不匹配")
             skill = db[sid]
+            if str(actor) in targets and skill["target_type"] != "Single":
+                raise ValueError(f"第 {turn} 行只有单体攻击能指定敌方目标")
             if skill["character"] not in (person["character"], "光球") or m[
                 "name"
-            ] not in {skill["name"], *skill.get("switch_forms", {})}:
+            ] not in display_names(skill):
                 raise ValueError("技能与国服资料不符")
             slots = target_slots(skill["target_type"], actor)
             if type(target) is not int or (target and target not in slots):
@@ -354,9 +371,17 @@ def save(doc, db, path=None, folder=LIBRARY):
 
 
 def same_team(a, b):
+    def skill_key(item):
+        # 异属性形态可能从任意一面开始采集。技能所在行仍必须相同。
+        names = [form["name"] for form in item["forms"]]
+        if all(form.get("element") for form in item["forms"]):
+            names.sort()
+        return item["skill"], names
+
     def identity(team):
         return [
-            (m["character"], m["default"], list(choices(m))) for m in team["members"]
+            (m["character"], m["default"], [skill_key(s) for s in m["skills"]])
+            for m in team["members"]
         ]
 
     return identity(a) == identity(b)

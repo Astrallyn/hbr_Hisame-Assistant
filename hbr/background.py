@@ -142,6 +142,12 @@ class BackgroundWindow(GameWindow):
         if displaced or manual_input():
             return SENT_WITH_INTERFERENCE
 
+    def pickup(self):
+        self.ready()
+        self.activate()
+        self.ready()
+        super().pickup()
+
     def escape(self):
         self.ready()
         self.activate()

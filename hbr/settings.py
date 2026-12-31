@@ -1,7 +1,10 @@
-from dataclasses import dataclass, field, asdict
+from copy import deepcopy
+from dataclasses import dataclass, field, asdict, replace
 from datetime import datetime
 from .catalog import ROOT, read_json, write_json
 from .spiral_cards import validate_priority
+from .spiral_order import SpiralOrder
+from .spiral_route import Route
 
 CONFIG = ROOT / "settings.json"
 # 关卡分组按国服光球顺序预填，可通过 orbs.json 独立修订。
@@ -10,6 +13,7 @@ SKIRMISH = "遭遇战刷战斗次数"
 SPIRAL = "梦幻螺旋"
 BY_COUNT, BY_TIME, FOREVER = LOOP_MODES = ("按次数", "按时长", "无限循环")
 MODES = ("光球周回", "遭遇战计数", "单场战斗", SKIRMISH, SPIRAL)
+TASK_MODES = tuple(mode for mode in MODES if mode != SPIRAL)
 ITEMS = ("光球BOSS入场券", "体力石", "备用体力", "体力")
 SPIRAL_ITEMS = ("废域票", "体力石", "备用体力", "体力")
 SPIRAL_FLOORS = tuple(range(1, 52, 5))
@@ -18,6 +22,9 @@ SPIRAL_MULTIPLIERS = ("1", "2", "3", "4", "5", MAX_MULTIPLIER)
 ORB_MAX_MULTIPLIER = 5
 MULTIPLIER_OPTIONS = (*(str(n) for n in range(1, ORB_MAX_MULTIPLIER + 1)), MAX_MULTIPLIER)
 STRATEGIES = ("AUTO", "战斗轴")
+SPIRAL_BATTLES = {"mob": "道中小怪", "boss": "关底 BOSS"}
+SPIRAL_AUTO_MODES = ("NORMAL", "FULL")
+SPIRAL_SUPPLIES = ("能量回复+5", "DP全回复（有击破修复）", "技能使用次数回复3次")
 BASIC = "全程普攻"
 SKIRMISH_STRATEGIES = (*STRATEGIES, BASIC)
 ENHANCED = "增强后台消息"
@@ -70,6 +77,18 @@ def validate_axis(actions, skills):
 
 
 @dataclass
+class SpiralBattle:
+    strategy: str = "AUTO"
+    axis_doc: dict | None = None
+
+    @property
+    def description(self):
+        if self.strategy == "AUTO":
+            return "AUTO"
+        return self.axis_doc["name"] if self.axis_doc else "待选战斗轴"
+
+
+@dataclass
 class Settings:
     title: str = "HeavenBurnsRed"
     mode: str = MODES[0]
@@ -92,9 +111,86 @@ class Settings:
     # 只保存分钟数。是否关机由本次实机任务单独确认。
     shutdown_minutes: int = 60
     spiral_item: str = SPIRAL_ITEMS[0]
+    spiral_fallback_items: list[str] = field(default_factory=list)
     spiral_multiplier: str = SPIRAL_MULTIPLIERS[0]
-    spiral_start_floor: int = SPIRAL_FLOORS[0]
-    spiral_card_priority: list[int] = field(default_factory=list)
+    spiral_start_floor: int = SPIRAL_FLOORS[-1]
+    spiral_mob_auto: str = SPIRAL_AUTO_MODES[0]
+    spiral_supply: str = SPIRAL_SUPPLIES[0]
+    spiral_card_priority: list[int | list[int]] = field(default_factory=list)
+    spiral_combat: dict[str, SpiralBattle] = field(
+        default_factory=lambda: {key: SpiralBattle() for key in SPIRAL_BATTLES}
+    )
+
+    last_task_mode: str = MODES[0]
+    spiral_order: SpiralOrder = field(default_factory=SpiralOrder)
+    spiral_route: Route = field(default_factory=Route)
+
+    @property
+    def spiral_items(self):
+        """旧配置只有首选道具，未勾选的道具不能自动启用。"""
+        if not isinstance(self.spiral_fallback_items, list):
+            raise ValueError("梦幻螺旋道具顺序格式错误，请重新选择")
+        items = (self.spiral_item, *self.spiral_fallback_items)
+        if any(i not in SPIRAL_ITEMS for i in items) or len(items) != len(set(items)):
+            raise ValueError("梦幻螺旋消耗道具无效或重复，请重新选择")
+        return items
+
+    @property
+    def spiral_item_description(self):
+        return " → ".join(self.spiral_items)
+
+    @property
+    def active_order(self):
+        order = self.spiral_order
+        if not order.enabled or self.spiral_combat["mob"].strategy != "AUTO" or not order.has_mob:
+            return order
+        # 道中切回 AUTO 保留已保存的编排，BOSS 和专用轴独立使用。
+        rules = [r for r in order.rules if r.get("kind") != "mob"]
+        return replace(order, opening=[], loop=[], rules=rules, enabled=bool(order.boss or rules))
+
+    def spiral_default(self, kind):
+        profile = self.spiral_combat[kind]
+        if kind == "mob" and self.active_order.enabled and self.active_order.has_mob:
+            # 有循环轴时没有空档，不校验或运行旧的单轴副本。
+            if self.spiral_order.loop or not profile.axis_doc:
+                return SpiralBattle()
+        return profile
+
+    @property
+    def combat_description(self):
+        if self.is_spiral:
+            order = self.active_order
+            plan = order.description() + " · " if order.enabled else ""
+            mob = "战斗编排" if order.enabled and order.has_mob else ""
+            if mob and not order.loop:
+                mob += "，空档用" + self.spiral_default("mob").description
+            return f"跑图 AUTO {self.spiral_mob_auto} · " + plan + " · ".join(
+                f"{name} / {mob if key == 'mob' and mob else self.spiral_combat[key].description}"
+                for key, name in SPIRAL_BATTLES.items()
+            )
+        return self.strategy
+
+    def for_spiral_battle(self, kind, override=None):
+        """为单场战斗生成独立配置，避免沿用普通任务的轴或上场的站位。"""
+        if not self.is_spiral or kind not in SPIRAL_BATTLES:
+            raise ValueError("请选择梦幻螺旋的战斗类型")
+        profile = SpiralBattle("战斗轴", override) if override else self.spiral_default(kind)
+        if profile.strategy not in STRATEGIES:
+            raise ValueError("请选择 AUTO 或自定义战斗轴")
+        doc = None
+        if profile.strategy == "战斗轴":
+            if not profile.axis_doc:
+                raise ValueError("请选择已存战斗轴")
+            doc = deepcopy(profile.axis_doc)
+        return replace(
+            self,
+            mode=MODES[2],
+            count=1,
+            schedule="",
+            axis=[],
+            strategy=profile.strategy,
+            axis_doc=doc,
+        )
 
     @property
     def is_spiral(self):
@@ -128,14 +224,20 @@ class Settings:
         if self.input_mode not in INPUT_MODES:
             raise ValueError("未知输入方式")
         choices = SKIRMISH_STRATEGIES if self.is_skirmish else STRATEGIES
-        if self.strategy not in choices:
+        if not self.is_spiral and self.strategy not in choices:
             raise ValueError("请选择适用于当前任务的战斗方式")
         if self.mode not in MODES or not self.title.strip():
             raise ValueError("请填写准确的游戏窗口标题和任务类型")
         if self.is_spiral:
-            validate_priority(self.spiral_card_priority)
-            if self.spiral_item not in SPIRAL_ITEMS:
-                raise ValueError("请选择梦幻螺旋的消耗道具")
+            if self.spiral_mob_auto != "FULL":
+                validate_priority(self.spiral_card_priority)
+            self.active_order.validate(skills)
+            self.spiral_route.validate()
+            if self.spiral_mob_auto not in SPIRAL_AUTO_MODES:
+                raise ValueError("跑图 AUTO 请选择 NORMAL 或 FULL")
+            if self.spiral_supply not in SPIRAL_SUPPLIES:
+                raise ValueError("请选择 BOSS 前的补给方式")
+            self.spiral_items  # 同时检查备用顺序
             if (
                 type(self.spiral_start_floor) is not int
                 or self.spiral_start_floor not in SPIRAL_FLOORS
@@ -170,6 +272,17 @@ class Settings:
         keys = {self.start_key, self.pause_key, self.stop_key}
         if len(keys) != 3 or not keys.issubset(KEYS):
             raise ValueError("三个快捷键需各不相同，限 F1–F12")
+        if self.is_spiral:
+            from .axis_store import executable
+
+            for key, name in SPIRAL_BATTLES.items():
+                try:
+                    battle = self.for_spiral_battle(key)
+                    if battle.axis_doc is not None:
+                        executable(battle.axis_doc, skills)
+                except (ValueError, KeyError, TypeError) as exc:
+                    raise ValueError(f"{name} · {exc}") from exc
+            return self
         if self.is_skirmish and self.strategy != "战斗轴":
             return self
         validate_axis(self.axis, skills)
@@ -203,4 +316,20 @@ class Settings:
             return cls()
         data = read_json(CONFIG)
         data["axis"] = [Action(**a) for a in data.pop("axis", [])]
+        profiles = data.get("spiral_combat", {})
+        data["spiral_order"] = SpiralOrder(**data.get("spiral_order", {}))
+        data["spiral_route"] = Route.load(data.get("spiral_route", {}))
+        if (
+            "spiral_combat" not in data
+            and data.get("mode") == SPIRAL
+            and data.get("axis_doc")
+            and data.get("strategy") == "战斗轴"
+        ):
+            profiles = {
+                key: dict(strategy="战斗轴", axis_doc=deepcopy(data["axis_doc"]))
+                for key in SPIRAL_BATTLES
+            }
+        data["spiral_combat"] = {
+            key: SpiralBattle(**profiles.get(key, {})) for key in SPIRAL_BATTLES
+        }
         return cls(**data)

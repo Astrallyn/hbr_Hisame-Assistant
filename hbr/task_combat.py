@@ -5,17 +5,132 @@ from tkinter import ttk, messagebox
 
 from . import axis_store, party_data
 from .catalog import read_json
-from .settings import BASIC, SKIRMISH_STRATEGIES, SKIRMISH
+from .settings import (
+    BASIC,
+    SKIRMISH_STRATEGIES,
+    SKIRMISH,
+    SPIRAL,
+    SPIRAL_BATTLES,
+    SPIRAL_AUTO_MODES,
+    SPIRAL_SUPPLIES,
+)
 from .ui_kit import card, button, frame, label, font, px, TEAL, CARD, PALE, MUTED
 
 
-def checked_axis(doc, skills):
+def checked_axis(doc, skills, *, spiral=False):
     """绑定独立副本，防止任务执行过程中被编辑、另存或切换。"""
     snapshot = deepcopy(doc)
     axis_store.executable(snapshot, skills)
-    if not axis_store.same_team(snapshot["team"], party_data.current()):
+    if not axis_store.same_team(snapshot["team"], party_data.current(spiral=spiral)):
         raise ValueError("所选轴与最近读取的队伍不一致，请核对角色与技能。")
     return snapshot
+
+
+def load_record(record):
+    path, name, updated, _ = record
+    doc = read_json(path)
+    if doc["name"] != name or doc["updated"] != updated:
+        raise ValueError("列表已变化，请重新选择战斗轴。")
+    return doc
+
+
+class SpiralPicker:
+    def __init__(self, parent, app, key, column):
+        self.app = app
+        self.key = key
+        self.name = SPIRAL_BATTLES[key]
+        self.profile = deepcopy(app.cfg.spiral_combat[key])
+        self.records = []
+        box = frame(parent)
+        box.grid(row=0, column=column, sticky="ew", padx=(px(10 * column), 0))
+        parent.columnconfigure(column, weight=1, uniform="battles")
+        label(box, self.name, 11, bold=True).pack(fill="x")
+        self.mode = ttk.Combobox(
+            box,
+            values=("AUTO", "自定义战斗轴"),
+            state="readonly",
+            width=10,
+            font=font(),
+        )
+        self.mode.pack(fill="x", pady=px(5))
+        self.mode.bind("<<ComboboxSelected>>", self.switch)
+        self.picker = ttk.Combobox(
+            box, width=10, font=font(), state="disabled", postcommand=self.reload
+        )
+        self.picker.pack(fill="x")
+        self.picker.bind("<<ComboboxSelected>>", self.choose)
+
+    def reload(self):
+        self.records = axis_store.listing(axis_store.library(self.key))
+        self.picker["values"] = [name for _, name, _, _ in self.records]
+
+    def switch(self, event=None):
+        if self.key == "mob" and not self.app.control and self.mode.current() == 1:
+            self.profile.strategy = "战斗轴"
+            order = self.app.spiral_page.battles.order
+            if order.plan.has_mob:
+                order.enabled.set(True)
+                order.change()
+            else:
+                self.app.update_summary()
+                self.app.spiral_page.edit_battle("order")
+            return
+        if (
+            not self.app.control
+            and self.mode.current() == 1
+            and not self.profile.axis_doc
+        ):
+            self.reload()
+            if not self.records:
+                self.refresh()
+                return self.app.spiral_page.edit_battle(self.key)
+        if not self.app.control:
+            self.profile.strategy = "AUTO" if self.mode.current() == 0 else "战斗轴"
+        self.app.update_summary()
+
+    def choose(self, event=None):
+        idx = self.picker.current()
+        if self.app.control or not 0 <= idx < len(self.records):
+            return self.refresh()
+        try:
+            doc = load_record(self.records[idx])
+            if doc.get("dual"):
+                raise ValueError("请在「战斗顺序 → 双体 BOSS」中选择双体专用轴。")
+            axis_store.executable(doc, self.app.data["skills"])
+        except Exception as exc:
+            self.refresh()
+            return messagebox.showwarning(self.name, str(exc), parent=self.app.root)
+        self.profile.axis_doc = doc
+        self.app.spiral_page.battles.load_profile(self.key)
+        self.app.log(f"{self.name} · 已选择「{doc['name']}」· {len(doc['turns'])} 行")
+        self.app.update_summary()
+
+    def refresh(self):
+        locked = self.app.control is not None
+        auto = self.profile.strategy == "AUTO"
+        self.mode.configure(state="disabled" if locked else "readonly")
+        self.mode.current(0 if auto else 1)
+        self.picker.configure(state="disabled" if locked or auto else "readonly")
+        if auto:
+            self.picker.pack_forget()
+            self.picker.set("游戏内 AUTO")
+            return
+        self.picker.pack(fill="x")
+        order = self.app.spiral_page.battles.order.plan
+        if self.key == "mob" and order.enabled and order.has_mob and order.loop:
+            self.picker.configure(state="disabled")
+            self.picker.set("按战斗编排执行")
+            return
+        self.reload()
+        doc = self.profile.axis_doc
+        if doc:
+            for i, (_, name, updated, _) in enumerate(self.records):
+                if (name, updated) == (doc["name"], doc.get("updated")):
+                    self.picker.current(i)
+                    return
+            self.picker.set("已选副本 · " + doc["name"])
+        else:
+            self.picker.set("请选择已存战斗轴" if self.records else "暂无已存战斗轴")
 
 
 class TaskCombat:
@@ -23,10 +138,45 @@ class TaskCombat:
         self.app = app
         self.strategy = app.vars["strategy"]
         self.records = []
-        self.skirmish = app.vars["mode"].get() == SKIRMISH
+        self.skirmish = (
+            app.cfg.last_task_mode if app.cfg.is_spiral else app.cfg.mode
+        ) == SKIRMISH
         self.choices = {False: "AUTO", True: "AUTO"}
-        box = card(parent)
-        box.pack(fill="x", pady=(0, px(12)))
+        container = card(parent)
+        container.pack(fill="x", pady=(0, px(12)))
+        self.spiral = frame(container)
+        self.pickers = {
+            key: SpiralPicker(self.spiral, app, key, i)
+            for i, key in enumerate(SPIRAL_BATTLES)
+        }
+        route = frame(self.spiral)
+        route.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(px(7), 0))
+        label(route, "跑图 AUTO", 10, bold=True).pack(side="left")
+        self.auto_mode = ttk.Combobox(
+            route,
+            values=SPIRAL_AUTO_MODES,
+            textvariable=app.vars["spiral_mob_auto"],
+            width=9,
+            font=font(),
+            state="readonly",
+        )
+        self.auto_mode.pack(side="left", padx=px(7))
+        label(route, "补给", 10, bold=True).pack(side="left")
+        self.supply = ttk.Combobox(
+            route,
+            values=SPIRAL_SUPPLIES,
+            textvariable=app.vars["spiral_supply"],
+            width=17,
+            font=font(9),
+            state="readonly",
+        )
+        self.supply.pack(side="left", fill="x", expand=True, padx=(px(4), 0))
+        self.spiral_note = label(self.spiral, "", 9, MUTED)
+        self.spiral_note.grid(
+            row=2, column=0, columnspan=2, sticky="ew", pady=(px(6), 0)
+        )
+        self.actions = []
+        self.regular = box = frame(container)
         bar = frame(box)
         bar.pack(fill="x")
         label(bar, "战斗方式", 13, bold=True).pack(side="left")
@@ -51,16 +201,45 @@ class TaskCombat:
             f"{name}  ·  {count} 行" for _, name, _, count in self.records
         ]
 
+    def spiral_profiles(self):
+        return {key: deepcopy(row.profile) for key, row in self.pickers.items()}
+
     def refresh(self):
         axis = self.app.axis
         active = axis.active
         strategy = self.strategy.get()
         skirmish = self.app.vars["mode"].get() == SKIRMISH
-        if skirmish != self.skirmish:
+        if self.app.vars["mode"].get() != SPIRAL and skirmish != self.skirmish:
             self.choices[self.skirmish] = strategy
             self.skirmish = skirmish
             strategy = self.choices[skirmish]
             self.strategy.set(strategy)
+        if self.app.vars["mode"].get() == SPIRAL:
+            self.regular.pack_forget()
+            self.spiral.pack(fill="x")
+            self.auto_mode.configure(
+                state="disabled" if self.app.control else "readonly"
+            )
+            self.supply.configure(state="disabled" if self.app.control else "readonly")
+            for row in self.pickers.values():
+                row.refresh()
+            for btn in self.actions:
+                btn.config(state="disabled" if self.app.control else "normal")
+            note = self.team_note()
+            order = self.app.spiral_page.battles.order.plan
+            if order.enabled:
+                info = order.description()
+                if order.has_mob and self.pickers["mob"].profile.strategy == "AUTO":
+                    info = "道中 AUTO · 已暂停道中编排"
+                note = info + ("\n" + note if note else "")
+            if note:
+                self.spiral_note.config(text=note)
+                self.spiral_note.grid()
+            else:
+                self.spiral_note.grid_remove()
+            return
+        self.spiral.pack_forget()
+        self.regular.pack(fill="x")
         if skirmish:
             self.buttons[BASIC].grid()
         else:
@@ -122,15 +301,36 @@ class TaskCombat:
             else "每场从第 1 行执行。请先关闭游戏内 AUTO。"
         )
 
+    def team_note(self):
+        order = self.app.spiral_page.battles.order.plan
+        selected = [
+            row
+            for row in self.pickers.values()
+            if row.profile.strategy == "战斗轴" and row.profile.axis_doc
+            and not (row.key == "mob" and order.enabled and order.loop)
+        ]
+        if not selected:
+            return ""
+        try:
+            team = party_data.current(spiral=True)
+            different = [
+                row.name
+                for row in selected
+                if not axis_store.same_team(row.profile.axis_doc["team"], team)
+            ]
+        except (OSError, ValueError, KeyError, TypeError):
+            return "尚未读取战斗队伍，执行前需核对角色与技能。"
+        if different:
+            return "、".join(different) + " · 与最近读取的战斗队伍不符"
+        return "已核对最近读取的战斗队伍，实机执行前需再次确认。"
+
     def choose(self, event=None):
         idx = self.picker.current()
         if self.app.control or idx < 0 or idx >= len(self.records):
             return self.refresh()
-        path, name, updated, _ = self.records[idx]
+        name = self.records[idx][1]
         try:
-            doc = read_json(path)
-            if doc["name"] != name or doc["updated"] != updated:
-                raise ValueError("列表已变化，请重新选择战斗轴。")
+            doc = load_record(self.records[idx])
             selected = checked_axis(doc, self.app.data["skills"])
         except Exception as exc:
             self.refresh()

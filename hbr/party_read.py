@@ -17,11 +17,25 @@ def similarity(a, b):
     return float(cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0])
 
 
-def panel(frame):
-    return (
-        similarity(frame[38:74, 246:449], template("top")) > 0.72
-        and similarity(frame[688:708, 685:750], template("bottom")) > 0.8
+def panel_scores(frame):
+    """同时核对自动配置和取消。多目标时底栏会增加 Q/E，取消随之左移。"""
+    top = cv2.matchTemplate(
+        frame[34:78, 240:455], template("top"), cv2.TM_CCOEFF_NORMED
     )
+    _, header, _, (_, dy) = cv2.minMaxLoc(top)
+    # 底栏在基础布局中从 x=685 开始，多目标布局中从 x=491 开始。
+    # 根据顶部按钮的实际纵向偏移，在同一条快捷键栏内定位「取消」。
+    y = 688 + dy - 4
+    bottom = cv2.matchTemplate(
+        frame[y - 3 : y + 23, 420:780], template("bottom"), cv2.TM_CCOEFF_NORMED
+    )
+    _, cancel, _, (dx, _) = cv2.minMaxLoc(bottom)
+    return header, cancel, 420 + dx
+
+
+def panel(frame):
+    header, cancel, _ = panel_scores(frame)
+    return header > 0.72 and cancel > 0.8
 
 
 def target_page(frame):
@@ -36,12 +50,17 @@ def target_page(frame):
 
 
 def command_page(frame):
-    # 客户区截图可能整体偏移数像素，两个按钮必须以相同偏移匹配。
+    # 两个按钮应整体同向偏移。缩放采样时允许高置信度峰值相差两像素。
     manual = cv2.matchTemplate(frame[26:59, 201:304], template("manual"), cv2.TM_CCOEFF_NORMED)
     if manual.max() < 0.8:
         return False
     action = cv2.matchTemplate(frame[564:614, 1116:1224], template("attack"), cv2.TM_CCOEFF_NORMED)
-    return bool(((manual >= 0.8) & (action >= 0.72)).any()) and not target_page(frame)
+    aligned = ((manual >= 0.8) & (action >= 0.72)).any()
+    if not aligned and manual.max() >= .89 and action.max() >= .81:
+        mx, my = cv2.minMaxLoc(manual)[3]
+        ax, ay = cv2.minMaxLoc(action)[3]
+        aligned = max(abs(mx-ax), abs(my-ay)) <= 4
+    return bool(aligned) and not target_page(frame)
 
 
 def face(frame, slot, radius=18):

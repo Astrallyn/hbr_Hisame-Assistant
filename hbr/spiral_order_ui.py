@@ -1,0 +1,348 @@
+"""梦幻螺旋的每场战斗编排与增益卡切轴。"""
+
+from copy import deepcopy
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+from . import axis_store
+from .appearance import Checkbutton
+from .axis_ui import compact
+from .settings import SPIRAL_BATTLES
+from .spiral_cards import catalog, search
+from .spiral_order import GROUPS
+from .task_combat import load_record
+from .ui_kit import CARD, MUTED, TEAL, TEXT, card, font, frame, label, px
+
+
+def combo(box, options=(), width=10):
+    widget = ttk.Combobox(
+        box, values=options, width=width, state="readonly", font=font()
+    )
+    if options:
+        widget.current(0)
+    return widget
+
+
+class QueuePane:
+    def __init__(self, parent, order, rules):
+        self.order, self.rules = order, rules
+        self.box = box = card(parent)
+        box.grid(
+            row=0,
+            column=int(rules),
+            sticky="nsew",
+            padx=(px(6), 0) if rules else (0, px(6)),
+        )
+        heading = frame(box)
+        heading.pack(fill="x")
+        label(heading, "增益卡切轴" if rules else "每场战斗顺序", 12, bold=True).pack(
+            side="left"
+        )
+        self.total = label(heading, "", 9, TEAL, True)
+        self.total.pack(side="right")
+        text = (
+            "只匹配已发动的卡，第一条命中生效。失效后从原位置继续。"
+            if rules
+            else "启动轴只走一遍，之后重复循环轴。BOSS 轴独立轮换。"
+        )
+        label(box, text, 9, MUTED).pack(fill="x", pady=px(5))
+        line = frame(box)
+        line.pack(fill="x")
+        names = SPIRAL_BATTLES if rules else GROUPS
+        self.keys = list(names)
+        self.kind = combo(line, list(names.values()), 10)
+        self.kind.pack(side="left")
+        self.kind.bind("<<ComboboxSelected>>", lambda e: self.reload())
+        self.axes = combo(line)
+        self.axes.pack(side="left", fill="x", expand=True, padx=(px(6), 0))
+        self.axes.configure(postcommand=self.reload)
+        line = frame(box)
+        line.pack(fill="x", pady=px(6))
+        if rules:
+            self.query = tk.StringVar()
+            label(line, "搜卡", 9).pack(side="left")
+            ttk.Entry(line, textvariable=self.query, width=8, font=font()).pack(
+                side="left", padx=px(5)
+            )
+            self.card = combo(line)
+            self.card.pack(side="left", fill="x", expand=True)
+            self.query.trace_add("write", self.filter_cards)
+            self.filter_cards()
+        else:
+            label(line, "连续使用", 10).pack(side="left")
+            self.count = ttk.Spinbox(line, from_=1, to=9999, width=5, font=font())
+            self.count.set("1")
+            self.count.pack(side="left", padx=px(6))
+            label(line, "场", 10).pack(side="left")
+        compact(line, "添加", self.add, "primary").pack(side="right", padx=(px(6), 0))
+        bar = frame(box)
+        bar.pack(side="bottom", fill="x", pady=(px(6), 0))
+        for title, fn in (
+            ("上移", lambda: self.move(-1)),
+            ("下移", lambda: self.move(1)),
+            ("移除", self.remove),
+        ):
+            compact(bar, title, fn).pack(side="left", padx=(0, px(5)))
+        compact(bar, "替换选中项", lambda: self.add(True), "secondary").pack(
+            side="right"
+        )
+        self.detail = label(
+            box, "", 9, MUTED, wraplength=px(395), justify="left", height=2
+        )
+        self.detail.pack(side="bottom", fill="x")
+        holder = frame(box)
+        holder.pack(fill="both", expand=True)
+        cols = (
+            [("顺位", 45), ("适用", 79), ("触发卡", 126), ("战斗轴", 120)]
+            if rules
+            else [("顺位", 45), ("类型", 80), ("连续场数", 80), ("战斗轴", 130)]
+        )
+        self.tree = tree = ttk.Treeview(
+            holder,
+            show="headings",
+            columns=[c for c, _ in cols],
+            height=4,
+            selectmode="browse",
+        )
+        for name, width in cols:
+            tree.heading(name, text=name, anchor="w")
+            tree.column(
+                name,
+                width=px(width),
+                minwidth=px(35),
+                stretch=name == "战斗轴",
+                anchor="w",
+            )
+        scroll = ttk.Scrollbar(holder, command=tree.yview)
+        scroll.pack(side="right", fill="y")
+        tree.config(yscrollcommand=scroll.set)
+        tree.pack(fill="both", expand=True)
+        tree.bind("<<TreeviewSelect>>", self.inspect)
+        tree.bind("<Delete>", lambda e: self.remove())
+        self.render()
+
+    def filter_cards(self, *_):
+        self.cards = search(self.query.get())
+        self.card["values"] = [f"#{c.number:03} · {c.effect}" for c in self.cards]
+        if self.cards:
+            self.card.current(0)
+        else:
+            self.card.set("无匹配卡片")
+
+    def reload(self):
+        key = self.keys[self.kind.current()]
+        self.group = "rules" if self.rules else key
+        self.scope = key if self.rules else ("boss" if key == "boss" else "mob")
+        self.records = axis_store.listing(axis_store.library(self.scope))
+        before = self.axes.get()
+        names = [r[1] for r in self.records]
+        self.axes["values"] = names
+        self.axes.set(
+            before
+            if before in names
+            else names[0]
+            if names
+            else "请先在" + SPIRAL_BATTLES[self.scope] + "页保存轴"
+        )
+
+    def selected(self):
+        sel = self.tree.selection()
+        return self.rows.get(sel[0]) if sel else None
+
+    def inspect(self, event=None):
+        where = self.selected()
+        if not where:
+            return
+        group, i = where
+        row = getattr(self.order.plan, group)[i]
+        info = row["axis"]["name"]
+        if self.rules:
+            c = catalog().get(row["card"])
+            info = (c.effect if c else "已失效") + " → " + info
+        else:
+            info += f" · 连续 {row['count']} 场 · 每场从第 1 行开始"
+        self.detail.config(text=info)
+
+    def render(self, select=None):
+        self.rows = {}
+        self.tree.delete(*self.tree.get_children())
+        for group in ["rules"] if self.rules else GROUPS:
+            for i, row in enumerate(getattr(self.order.plan, group)):
+                item = f"{group}-{i}"
+                self.rows[item] = (group, i)
+                if self.rules:
+                    c = catalog().get(row["card"])
+                    desc = f"#{c.number:03} {c.effect}" if c else "已失效"
+                    name = SPIRAL_BATTLES[row["kind"]]
+                else:
+                    name = GROUPS[group]
+                    desc = f"× {row['count']}"
+                self.tree.insert(
+                    "", "end", iid=item, values=(i + 1, name, desc, row["axis"]["name"])
+                )
+                if select == (group, i):
+                    self.tree.selection_set(item)
+                    self.tree.see(item)
+        plan = self.order.plan
+        self.total.config(
+            text=f"{len(plan.rules)} 条"
+            if self.rules
+            else " · ".join(f"{title} {plan.count(k)}" for k, title in GROUPS.items())
+        )
+        self.detail.config(
+            text="选中后可调整顺位，或用上方设置替换。"
+            if self.rules
+            else "道中按启动轴、循环轴依次执行。空档使用默认轴，未设则 AUTO。"
+        )
+
+    def add(self, replace=False):
+        target = self.selected()
+        if replace and (not target or target[0] != self.group):
+            return messagebox.showinfo("战斗顺序", "请选中一条同类型的记录。")
+        try:
+            index = self.axes.current()
+            if index < 0:
+                raise ValueError(
+                    "请先在「"
+                    + SPIRAL_BATTLES[self.scope]
+                    + "」页保存并选择可用的战斗轴。"
+                )
+            doc = load_record(self.records[index])
+            if doc.get("dual"):
+                raise ValueError("请将双体战斗轴放在双体 BOSS 专用栏")
+            axis_store.executable(doc, self.order.app.data["skills"])
+            row = {"axis": doc}
+            if self.rules:
+                if self.card.current() < 0:
+                    raise ValueError("请选择要匹配的增益卡")
+                row.update(card=self.cards[self.card.current()].id, kind=self.scope)
+            else:
+                count = self.count.get().strip()
+                if not count.isdecimal() or not 1 <= int(count) <= 9999:
+                    raise ValueError("连续场数应为 1 至 9999 之间的整数")
+                row["count"] = int(count)
+        except (ValueError, KeyError, TypeError, OSError) as e:
+            return messagebox.showwarning("无法添加战斗轴", str(e))
+        rows = getattr(self.order.plan, self.group)
+        if replace:
+            pos = target[1]
+            rows[pos] = row
+        else:
+            pos = len(rows)
+            rows.append(row)
+        self.order.enabled.set(True)
+        self.render((self.group, pos))
+        self.order.change(activate_mob=self.scope == "mob")
+
+    def move(self, delta):
+        target = self.selected()
+        if target:
+            group, i = target
+            rows = getattr(self.order.plan, group)
+            if 0 <= i + delta < len(rows):
+                rows.insert(i + delta, rows.pop(i))
+                self.render((group, i + delta))
+                self.order.change()
+
+    def remove(self):
+        target = self.selected()
+        if target:
+            group, i = target
+            rows = getattr(self.order.plan, group)
+            rows.pop(i)
+            self.render((group, min(i, len(rows) - 1)))
+            if not any(getattr(self.order.plan, key) for key in (*GROUPS, "rules")):
+                self.order.enabled.set(False)
+            self.order.change()
+
+
+class OrderEditor:
+    def __init__(self, parent, app):
+        self.app = app
+        self.plan = deepcopy(app.cfg.spiral_order)
+        self.enabled = tk.BooleanVar(value=self.plan.enabled)
+        self.toggle = Checkbutton(
+            parent,
+            text="启用战斗顺序与切轴",
+            variable=self.enabled,
+            command=lambda: self.change(activate_mob=True),
+            font=font(10, True),
+            bg=CARD,
+            fg=TEXT,
+            selectcolor=CARD,
+            activebackground=CARD,
+            activeforeground=TEAL,
+        )
+        self.toggle.pack(anchor="w", pady=(0, px(6)))
+        special = frame(parent, CARD, padx=px(10), pady=px(8))
+        special.pack(fill="x", pady=(0, px(7)))
+        self.special_boxes = {}
+        for key, title in (("dual", "双体 BOSS"), ("gold", "黄金跳虫")):
+            label(special, title, 10, TEAL, True).pack(side="left", padx=px(7))
+            box = self.special_boxes[key] = combo(special, width=19)
+            box.pack(side="left", fill="x", expand=True)
+            box.configure(postcommand=lambda k=key: self.refresh_special(k))
+            box.bind("<<ComboboxSelected>>", lambda e, k=key: self.choose_special(k))
+            self.refresh_special(key)
+        label(special, "  专用轴独立生效，不占轮换场次", 9, MUTED).pack(side="right")
+        panes = frame(parent)
+        panes.pack(fill="both", expand=True)
+        panes.rowconfigure(0, weight=1)
+        for i in (0, 1):
+            panes.columnconfigure(i, uniform="panes", weight=1)
+        self.sequence = QueuePane(panes, self, False)
+        self.rules = QueuePane(panes, self, True)
+
+    def refresh_special(self, key):
+        box = self.special_boxes[key]
+        folder = axis_store.library("boss" if key == "dual" else "mob")
+        docs = []
+        for record in axis_store.listing(folder):
+            try:
+                doc = load_record(record)
+                if bool(doc.get("dual")) == (key == "dual"):
+                    docs.append(doc)
+            except (OSError, KeyError, ValueError, TypeError):
+                continue
+        current = self.plan.special.get(key)
+        snapshot = current and current not in docs
+        if snapshot:
+            docs.insert(0, current)
+        box.docs = [None, *docs]
+        fallback = "沿用 BOSS 设置" if key == "dual" else "沿用小怪设置"
+        choices = [d["name"] for d in docs]
+        if snapshot:
+            choices[0] += "（已保存副本）"
+        box["values"] = [fallback, *choices]
+        box.current(box.docs.index(current))
+
+    def choose_special(self, key):
+        box = self.special_boxes[key]
+        if self.app.control or self.app.confirming or box.current() < 0:
+            return self.refresh_special(key)
+        doc = box.docs[box.current()]
+        try:
+            if doc:
+                axis_store.executable(doc, self.app.data["skills"])
+                self.plan.special[key] = deepcopy(doc)
+            else:
+                self.plan.special.pop(key, None)
+        except (KeyError, TypeError, ValueError) as exc:
+            messagebox.showwarning("专用战斗轴", str(exc), parent=box)
+            self.refresh_special(key)
+        self.app.update_summary()
+
+    def change(self, activate_mob=False):
+        self.plan.enabled = self.enabled.get()
+        mob = self.app.combat.pickers["mob"].profile
+        if self.plan.enabled and self.plan.has_mob and activate_mob:
+            mob.strategy = "战斗轴"
+        elif not (self.plan.enabled and self.plan.has_mob) and not mob.axis_doc:
+            mob.strategy = "AUTO"
+        self.app.update_summary()
+
+    def show(self):
+        for key in self.special_boxes:
+            self.refresh_special(key)
+        self.sequence.reload()
+        self.rules.reload()

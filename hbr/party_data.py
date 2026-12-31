@@ -7,13 +7,16 @@ import cv2
 import numpy as np
 from .catalog import ROOT, CACHE, read_json, write_json
 from .vision import recognize, canonical
+from .skill_elements import element
 
 TEAMS = ROOT / "teams"
 ACTIVE = TEAMS / "current.json"
 
 
-def current():
-    key = read_json(ACTIVE)["team"]
+def current(*, spiral=False):
+    # 旧版共用队伍。首次在螺旋内读取后，两个模块独立记录最近的队伍。
+    pointer = TEAMS / "spiral.json" if spiral else ACTIVE
+    key = read_json(pointer if pointer.exists() else ACTIVE)["team"]
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", key):
         raise ValueError("无效队伍目录")
     return read_json(TEAMS / key / "team.json")
@@ -30,7 +33,7 @@ def title(pic):
     return "".join(w[0] for w in sorted(words, key=lambda w: w[1][0])).strip()
 
 
-def resolve(skills, character, names):
+def resolve(skills, character, names, elements=None):
     found = []
     for sid, s in skills.items():
         if s["passive"] or s["character"] not in (character, "光球"):
@@ -38,6 +41,14 @@ def resolve(skills, character, names):
         forms = s.get("switch_forms", {})
         allowed = {canonical(x): x for x in [s["name"], *forms]}
         if all(canonical(x) in allowed for x in names):
+            if elements is not None:
+                ids = s.get("switch_elements", {})
+                if len(ids) == 2 and set(elements) == set(ids):
+                    found.append((sid, [
+                        dict(name=f"{s['name']}（{e}）", element=e, branch_ids=[ids[e]])
+                        for e in elements
+                    ]))
+                continue
             if len(set(forms) | {s["name"]}) > 1 and len(names) < 2:
                 raise ValueError(f"{character} 的 {names[0]} 缺少切换形态")
             found.append(
@@ -75,7 +86,7 @@ def identify(db, names):
     return candidates.pop()
 
 
-def assemble(source, key, characters, avatars, counts, progress=lambda msg: None):
+def assemble(source, key, characters, avatars, counts, progress=lambda msg: None, *, spiral=False):
     """仅在六人全部匹配后才更新当前队伍指针。"""
     if (
         not re.fullmatch(r"[a-zA-Z0-9_-]+", key)
@@ -118,14 +129,24 @@ def assemble(source, key, characters, avatars, counts, progress=lambda msg: None
         for j in range(1, count + 1):
             tag = f"{j:02}"
             names = [originals[j - 1]]
+            elements = None
             if (Path(source) / f"scan{i}_{tag}_other.png").exists():
                 before, other, restored = [
                     sample(tag + "_" + s) for s in ("before", "other", "restore")
                 ]
-                if before != restored or before != names[0] or other == before:
+                if not canonical(before) == canonical(restored) == canonical(names[0]):
                     raise ValueError(f"{character} 第 {j} 项切换或复原未确认")
+                if canonical(other) == canonical(before):
+                    paths = [Path(source) / f"scan{i}_{tag}_{phase}_badge.png"
+                             for phase in ("before", "other", "restore")]
+                    a, b, check = [element(read_image(p)) if p.exists() else None for p in paths]
+                    if not a or not b or a == b or a != check:
+                        raise ValueError(f"{character}「{before}」同名形态的属性切换或复原未确认")
+                    elements = (a, b)
                 names.append(other)
-            sid, forms = resolve(db, character, names)
+            sid, forms = resolve(db, character, names, elements)
+            if elements is None and db[sid].get("switch_elements"):
+                raise ValueError(f"{character}「{names[0]}」缺少切换属性，请重新读取")
             for k, f in enumerate(forms):
                 f["image"] = f"{i}_{tag}" + ("_other" if k else "") + ".png"
             member["skills"].append(dict(index=j, skill=sid, forms=forms))
@@ -139,5 +160,5 @@ def assemble(source, key, characters, avatars, counts, progress=lambda msg: None
         members=members,
     )
     write_json(dest / "team.json", data)
-    write_json(ACTIVE, dict(team=key))
+    write_json(TEAMS / "spiral.json" if spiral else ACTIVE, dict(team=key))
     return data

@@ -17,6 +17,7 @@ class AxisStep:
     target: int = 0
     level: int = 0
     battle: bool = True
+    enemy: int = 0
 
 
 def swaps(current, front):
@@ -83,10 +84,14 @@ def compile_steps(doc):
                 front=front,
             )
         )
+        enemies = row.get("enemies", {})
         for move in row["moves"]:
             actor, target = move["actor"], move["target"]
+            enemy = enemies.get(str(actor), 0)
             who = member(doc, actor)["character"]
             dest = " → " + member(doc, target)["character"] if target else ""
+            if enemy:
+                dest = f" → 敌方 {enemy}"
             steps.append(
                 AxisStep(
                     "skill",
@@ -96,8 +101,15 @@ def compile_steps(doc):
                     skill=move["skill"],
                     name=move["name"],
                     target=target,
+                    enemy=enemy,
                 )
             )
+        for actor in front:
+            enemy = enemies.get(str(actor))
+            if enemy and not any(move["actor"] == actor for move in row["moves"]):
+                who = member(doc, actor)["character"]
+                steps.append(AxisStep("enemy", f"{prefix} · {who} · 默认行动 → 敌方 {enemy}",
+                                      actor=actor, enemy=enemy, front=front))
         following = rows[i + 1] if i + 1 < len(rows) else {}
         post = starts(following) if following.get("od_position") == AFTER else 0
         suffix = f"并预约后置 OD{post}" if post else ""

@@ -9,9 +9,9 @@ import re
 from PIL import Image, ImageTk, ImageDraw
 
 from . import axis_store as store
-from .appearance import Button, Canvas, Listbox
+from .appearance import Button, Canvas, Checkbutton, Listbox
 from . import party_data
-from .settings import INPUT_MODES, RESTORE
+from .settings import INPUT_MODES, RESTORE, SPIRAL, SPIRAL_BATTLES
 from .task_combat import checked_axis
 from .catalog import read_json, write_json
 from .ui_kit import (
@@ -43,10 +43,12 @@ def compact(parent, text, command, kind="normal"):
 
 
 class AxisEditor:
-    def __init__(self, parent, app):
+    def __init__(self, parent, app, *, kind=None):
         self.app = app
-        self.actions = list(app.cfg.axis)
-        self.active = deepcopy(app.cfg.axis_doc)
+        self.kind = kind
+        self.library = store.library(kind)
+        self.actions = [] if kind else list(app.cfg.axis)
+        self.active = None if kind else deepcopy(app.cfg.axis_doc)
         self.path = None
         self.doc = None
         self.dirty = False
@@ -55,12 +57,16 @@ class AxisEditor:
         self.name = tk.StringVar()
         self.name.trace_add("write", self.changed)
         self.query.trace_add("write", lambda *_: self.populate())
-        sidebar = frame(parent, NAVY, width=px(206), padx=px(13), pady=px(14))
+        sidebar = frame(
+            parent, NAVY, width=px(206), padx=px(13), pady=px(7 if kind else 14)
+        )
         sidebar.pack(side="left", fill="y", padx=(0, px(12)))
         sidebar.pack_propagate(False)
-        button(sidebar, "＋  新建战斗轴", self.new, "primary").pack(fill="x")
+        (compact if kind else button)(
+            sidebar, "＋  新建战斗轴", self.new, "primary"
+        ).pack(fill="x")
         bar = frame(sidebar)
-        bar.pack(fill="x", pady=(px(14), px(6)))
+        bar.pack(fill="x", pady=(px(6 if kind else 14), px(4)))
         label(bar, "已存战斗轴", 11, CARD, True).pack(side="left")
         self.sort = Button(
             bar,
@@ -73,7 +79,10 @@ class AxisEditor:
             cursor="hand2",
         )
         self.sort.pack(side="right")
-        label(sidebar, "按轴名搜索", 9, "#B6C6D5").pack(fill="x")
+        if not kind:
+            label(sidebar, "按轴名搜索", 9, "#B6C6D5").pack(fill="x")
+        else:
+            label(sidebar, "搜索轴名", 9, "#B6C6D5").pack(anchor="w")
         ttk.Entry(sidebar, textvariable=self.query, font=font(10)).pack(
             fill="x", pady=(px(3), px(9))
         )
@@ -83,10 +92,21 @@ class AxisEditor:
         self.refresh = compact(tools, "同步数据", app.sync)
         self.refresh.pack(side="right")
         self.cancel_read = Event()
-        self.read_button = compact(sidebar, "读取当前队伍", self.read_team, "secondary")
-        self.read_button.pack(side="bottom", fill="x", pady=(px(7), 0))
-        self.od_check = compact(sidebar, "检测 OD 可用等级", self.inspect_od)
-        self.od_check.pack(side="bottom", fill="x", pady=(px(7), 0))
+        checks = frame(sidebar) if kind else sidebar
+        if kind:
+            checks.pack(side="bottom", fill="x", pady=(px(5), 0))
+        self.read_button = compact(
+            checks, "读取队伍" if kind else "读取当前队伍", self.read_team, "secondary"
+        )
+        self.od_check = compact(
+            checks, "检测 OD" if kind else "检测 OD 可用等级", self.inspect_od
+        )
+        if kind:
+            self.read_button.pack(side="left")
+            self.od_check.pack(side="right")
+        else:
+            self.read_button.pack(side="bottom", fill="x", pady=(px(7), 0))
+            self.od_check.pack(side="bottom", fill="x", pady=(px(7), 0))
         self.trial_button = compact(sidebar, "测试战斗轴", self.test_axis, "primary")
         self.trial_button.pack(side="bottom", fill="x", pady=(px(9), px(3)))
         # 测试单独选输入方式，不改动正式周回的配置。
@@ -135,12 +155,14 @@ class AxisEditor:
             self.status.config(text="●  尚未保存", fg="#AC6423")
 
     def discard(self):
+        scope = SPIRAL_BATTLES.get(self.kind, "普通任务")
         return not self.dirty or messagebox.askyesno(
-            "未保存的战斗轴", "离开后将丢弃当前修改，是否继续？"
+            "未保存的战斗轴",
+            f"{scope} · {self.name.get() or '未命名战斗轴'}\n离开后将丢弃当前修改，是否继续？",
         )
 
     def test_axis(self):
-        self.app.start_trial(self.doc, self.name.get().strip() or "未命名战斗轴")
+        self.app.start_trial(self.doc, self.name.get().strip() or "未命名战斗轴", self)
 
     def inspect_od(self):
         from .overdrive import inspect_window
@@ -157,7 +179,9 @@ class AxisEditor:
         def done(msg):
             app.busy = False
             app.status.set("待命")
-            self.od_check.config(state="normal", text="检测 OD 可用等级")
+            self.od_check.config(
+                state="normal", text="检测 OD" if self.kind else "检测 OD 可用等级"
+            )
             if not self.cancel_read.is_set():
                 app.log(msg)
                 messagebox.showinfo("OD 只读检测", msg)
@@ -194,7 +218,9 @@ class AxisEditor:
         def done(result):
             app.busy = False
             app.status.set("待命")
-            self.read_button.config(state="normal", text="读取当前队伍")
+            self.read_button.config(
+                state="normal", text="读取队伍" if self.kind else "读取当前队伍"
+            )
             if isinstance(result, str):
                 return app.fail(result + "\n上次完整队伍已保留。请核对站位与技能形态。")
             if self.doc["team"]["members"]:
@@ -206,7 +232,13 @@ class AxisEditor:
                 self.attach_team(result)
                 app.log("读取完成，已载入队伍，回合站位由你选择")
 
-        app.background(lambda: scan(title, report, self.cancel_read.is_set), done, done)
+        app.background(
+            lambda: scan(
+                title, report, self.cancel_read.is_set, spiral=bool(self.kind)
+            ),
+            done,
+            done,
+        )
 
     def new(self):
         if self.discard():
@@ -218,7 +250,9 @@ class AxisEditor:
             return
         try:
             doc = deepcopy(self.doc)
-            doc["team"] = deepcopy(team if team is not None else party_data.current())
+            doc["team"] = deepcopy(
+                team if team is not None else party_data.current(spiral=bool(self.kind))
+            )
             typed_name = self.name.get()
             store.validate(doc, self.db, allow_pending_target=True)
             self.display(doc, self.path)
@@ -233,7 +267,7 @@ class AxisEditor:
         self.populate()
 
     def populate(self):
-        rows = store.listing()
+        rows = store.listing(self.library)
         q = self.query.get().strip().casefold()
         self.records = [
             r for r in (rows if self.latest else reversed(rows)) if q in r[1].casefold()
@@ -262,7 +296,11 @@ class AxisEditor:
     def open_path(self, path, internal=False):
         try:
             data = read_json(path)
-            team = party_data.current() if data["version"] == 1 else None
+            team = (
+                party_data.current(spiral=bool(self.kind))
+                if data["version"] == 1
+                else None
+            )
             doc = store.decode(data, team, self.db)
             if not internal:
                 doc["name"] = doc.get("name") or path.stem
@@ -366,7 +404,10 @@ class AxisEditor:
         strip.pack(fill="x", pady=(px(10), px(6)))
         self.counter = label(strip, "", 12, TEXT, True)
         self.counter.pack(side="left")
-        label(strip, "   点头像换位，点行动选技能", 9, MUTED).pack(side="left")
+        self.dual = tk.BooleanVar(strip, value=doc.get("dual", False))
+        Checkbutton(strip, text="双体 · 左 1 / 右 2", variable=self.dual,
+                    command=self.toggle_dual, font=font(9, True), bg=CARD, fg=TEAL,
+                    activebackground=CARD, selectcolor=CARD, cursor="hand2").pack(side="left", padx=px(12))
         compact(strip, "＋ 添加回合", self.append, "secondary").pack(side="right")
         compact(strip, "复制末回合", lambda: self.append(True)).pack(
             side="right", padx=px(5)
@@ -547,7 +588,18 @@ class AxisEditor:
         self.changed()
         self.render()
 
-    def target_field(self, cell, row, move):
+    def toggle_dual(self):
+        self.doc["dual"] = self.dual.get()
+        if not self.dual.get():
+            for row in self.doc["turns"]:
+                row.pop("enemies", None)
+        self.changed()
+        self.render()
+
+    def target_field(self, cell, row, move, actor):
+        enemy = self.doc.get("dual") and (
+            self.db[move["skill"]]["target_type"] == "Single" if move else store.is_default(row, actor)
+        )
         slots = (
             store.target_slots(self.db[move["skill"]]["target_type"], move["actor"])
             if move
@@ -555,7 +607,7 @@ class AxisEditor:
         )
         field = frame(cell)
         field.pack(fill="x", padx=(0, px(5)), pady=(px(3), 0))
-        label(field, "目标", 9, TEAL if slots else MUTED).pack(
+        label(field, "敌方" if enemy else "目标", 9, TEAL if slots or enemy else MUTED).pack(
             side="left", padx=(0, px(5))
         )
         box = ttk.Combobox(
@@ -563,11 +615,25 @@ class AxisEditor:
             width=5,
             font=font(9),
             style="Axis.TCombobox",
-            state="readonly" if slots else "disabled",
-            values=["", *(store.member(self.doc, n)["character"] for n in slots)],
+            state="readonly" if slots or enemy else "disabled",
+            values=["默认", "1 · 左", "2 · 右"] if enemy else ["", *(store.member(self.doc, n)["character"] for n in slots)],
         )
         box.pack(side="left", fill="x", expand=True)
         box.bind("<MouseWheel>", lambda e: "break")
+        if enemy:
+            key = str(actor)
+            box.current(row.get("enemies", {}).get(key, 0))
+
+            def choose_enemy(event):
+                number = box.current()
+                if number in (1, 2):
+                    row.setdefault("enemies", {})[key] = number
+                else:
+                    row.get("enemies", {}).pop(key, None)
+                self.changed()
+
+            box.bind("<<ComboboxSelected>>", choose_enemy)
+            return
         if not slots:
             return
         ids = (0, *slots)
@@ -634,7 +700,7 @@ class AxisEditor:
                     True,
                 )
                 bottom.pack(fill="x")
-                self.target_field(cell, row, move)
+                self.target_field(cell, row, move, actor)
                 for w in (cell, top, bottom):
                     w.config(cursor="hand2")
                     w.bind("<Button-1>", lambda e, t=i, k=pos: self.popup(e, t, k))
@@ -674,7 +740,7 @@ class AxisEditor:
         try:
             candidate = deepcopy(self.doc)
             candidate["name"] = name.strip()
-            saved = store.save(candidate, self.db, path)
+            saved = store.save(candidate, self.db, path, folder=self.library)
             self.query.set("")
             self.display(candidate, saved)
             self.status.config(text="已保存  ·  " + candidate["updated"][11:16])
@@ -705,7 +771,7 @@ class AxisEditor:
 
     def remove(self):
         if not self.path or not messagebox.askyesno(
-            "移入回收站", "将当前轴移入项目 axes/回收站？已启用的任务配置会保留。"
+            "移入回收站", "将当前轴移入本轴库的回收站？已启用的任务配置会保留。"
         ):
             return
         try:
@@ -721,11 +787,18 @@ class AxisEditor:
         if self.app.control or self.app.confirming:
             return messagebox.showinfo("保存并启用", "请等当前任务结束后再切换战斗轴。")
         try:
-            checked_axis(self.doc, self.db)
+            if self.kind:
+                store.executable(deepcopy(self.doc), self.db)
+            else:
+                checked_axis(self.doc, self.db)
         except Exception as e:
             return messagebox.showwarning("无法启用", str(e))
         if (not self.path or self.dirty) and not self.save():
             return
+        if self.kind:
+            return self.app.spiral_page.battles.apply(self.kind, self.doc)
+        if self.app.vars["mode"].get() == SPIRAL:
+            self.app.show(0)
         prev = self.actions, self.app.vars["strategy"].get(), self.active
         self.actions = []
         self.active = deepcopy(self.doc)
@@ -736,6 +809,7 @@ class AxisEditor:
         else:
             self.actions, self.active = prev[0], prev[2]
             self.app.vars["strategy"].set(prev[1])
+            self.app.show(1)
 
     def export(self):
         try:

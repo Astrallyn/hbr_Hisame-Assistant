@@ -112,6 +112,10 @@ class ForegroundWindow(GameWindow):
         if any(pressed(k) & 0x8000 for k in (1, 2, 4, 16, 17, 18)):
             raise RuntimeError("检测到鼠标按键或修饰键按下，未点击")
 
+    def pickup(self):
+        self.ensure_active()
+        super().pickup()
+
     def escape(self):
         self.ensure_active()
         super().escape()

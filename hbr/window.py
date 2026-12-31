@@ -171,6 +171,15 @@ class GameWindow:
         sleep(0.055)
         self.post(0x202, 0, point)
 
+    def pickup(self):
+        self.check()
+        self.post(0x100, 0x46, 0x210001)
+        try:
+            sleep(0.065)
+        finally:
+            if pid_of(self.hwnd) == self.pid:
+                self.post(0x101, 0x46, 0xC0210001)
+
     def escape(self):
         self.check()
         self.post(0x100, 27, 0x10001)

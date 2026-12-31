@@ -6,8 +6,9 @@ from .overdrive import badge
 import cv2
 import numpy as np
 from .party_data import TEAMS, read_image, title
-from .party_read import face
-from .party_pages import title_strip
+from .party_read import face, template
+from .party_pages import switch_icon, title_strip
+from .skill_elements import badge_strip, element
 from .vision import canonical
 
 
@@ -29,6 +30,7 @@ class BattleImages:
         self.names = {m["slot"]: m["character"] for m in team["members"]}
         self.portraits = []
         self.skills = {}
+        self.elements = {}
         for m in team["members"]:
             who = m["slot"]
             path = self.root / f"{who}_battle.png"
@@ -44,6 +46,8 @@ class BattleImages:
                     if not re.fullmatch(r"[1-6]_[0-9]+(?:_other)?\.png", name):
                         raise ValueError("技能标题路径有误")
                     self.skills[who, form["name"]] = read_image(self.root / name)
+                    if form.get("element"):
+                        self.elements[who, form["name"]] = form["element"]
 
     def order(self, frame):
         return self.identify(frame)[0]
@@ -88,11 +92,21 @@ class BattleImages:
         strip = title_strip(frame, line)
         # 只比较文字区域，切换技能可能共用很长的前缀，分数接近时由 OCR 判别。
         scores = []
+        badge = None
         for name in candidates:
             ref = self.skills[actor, name]
-            width = min(378, 12 + 26 * len(name))
+            expected = self.elements.get((actor, name))
+            if expected:
+                if badge is None:
+                    confidence, point = switch_icon(frame, line, template("switch"))
+                    badge = element(badge_strip(frame, point)) if confidence >= 0.81 else ""
+                if badge != expected:
+                    continue
+            width = min(378, 12 + 26 * (len(name) - (3 if expected else 0)))
             score = match(strip, ref[:, 4:width])
             scores.append((score, name))
+        if not scores:
+            return None
         scores.sort(reverse=True)
         if scores[0][0] >= 0.93 and (
             len(scores) < 2 or scores[0][0] - scores[1][0] > 0.04
@@ -101,7 +115,11 @@ class BattleImages:
         if not ocr:
             return None
         value = canonical(title(strip))
-        return next((n for n in candidates if canonical(n) == value), None)
+        for _, name in scores:
+            raw = name[:-3] if (actor, name) in self.elements else name
+            if canonical(raw) == value:
+                return name
+        return None
 
 
 def usable(frame, line):
@@ -122,7 +140,7 @@ class Reservation:
     last_try: float = -100.0
     attempts: int = 0
 
-    def update(self, frame, now, level=1):
+    def update(self, frame, now, level=1, *, allow_click=True):
         if self.queued:
             return False
         current = badge(frame)
@@ -138,6 +156,8 @@ class Reservation:
             self.queued = self.dark_frames >= 3
             return False
         self.dark_frames = 0
+        if not allow_click:
+            return False
         if current.level < level:
             self.last_try = -100.0
             return False

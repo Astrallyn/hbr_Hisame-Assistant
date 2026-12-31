@@ -1,4 +1,4 @@
-"""非阻塞更新公告。任务运行时只改变按钮，不打断游戏。"""
+"""非阻塞更新公告。已读版本和自动检查偏好独立于任务配置保存。"""
 
 import logging
 import os
@@ -28,30 +28,62 @@ class UpdateCenter:
             / "notices.json"
         )
         try:
-            self.seen = read_json(self.state).get(RELEASE_REPO)
-        except (OSError, ValueError, AttributeError):
-            self.seen = None
-        self.check_button = button(
-            parent, "检查更新", lambda: self.check(True), "secondary"
+            saved = read_json(self.state)
+        except (OSError, ValueError):
+            saved = {}
+        self.saved = saved if isinstance(saved, dict) else {}
+        self.seen = self.saved.get(RELEASE_REPO)
+        self.enabled = tk.BooleanVar(
+            self.root, self.saved.get("receive_notices") is not False
         )
-        self.check_button.pack(side="left", padx=px(15))
+        self.check_button = button(
+            parent, "检查更新", lambda: self.check(True), "secondary", width=12
+        )
+        self.check_button.pack(side="right")
         self.badge = button(parent, "", self.view, "primary")
-        self.timer = self.root.after(4000, self.poll)
-        self.retry = None
+        self.timer = self.retry = None
+        if self.enabled.get():
+            self.timer = self.root.after(4000, self.poll)
         self.root.bind("<Destroy>", self.close, add="+")
+
+    def cancel_jobs(self):
+        for job in (self.timer, self.retry):
+            if job:
+                self.root.after_cancel(job)
+        self.timer = self.retry = self.pending = None
+
+    def toggle(self):
+        enabled = self.enabled.get()
+        data = {**self.saved, "receive_notices": enabled}
+        try:
+            write_json(self.state, data)
+        except OSError as exc:
+            self.enabled.set(not enabled)
+            messagebox.showwarning(
+                "设置未保存", str(exc), parent=self.check_button.winfo_toplevel()
+            )
+            return
+        self.saved = data
+        self.cancel_jobs()
+        self.badge.pack_forget()
+        if enabled:
+            self.timer = self.root.after(1000, self.poll)
 
     def close(self, event):
         if event.widget is self.root:
-            for job in (self.timer, self.retry):
-                if job:
-                    self.root.after_cancel(job)
+            self.cancel_jobs()
 
     def poll(self):
+        self.timer = None
+        if not self.enabled.get():
+            return
         self.timer = self.root.after(CHECK_MS, self.poll)
         if RELEASE_REPO and not self.running:
             self.check(False)
 
     def check(self, manual):
+        if not manual and not self.enabled.get():
+            return
         self.manual |= manual
         if self.running:
             return
@@ -74,21 +106,28 @@ class UpdateCenter:
 
     def error(self, reason):
         if self.reset():
-            messagebox.showwarning("检查更新", reason, parent=self.root)
+            panel = self.check_button.winfo_toplevel()
+            messagebox.showwarning(
+                "检查更新",
+                reason,
+                parent=panel if panel.winfo_viewable() else self.root,
+            )
 
     def result(self, release):
         if isinstance(release, str):
             self.error(release)
             return
         manual = self.reset()
+        if not manual and not self.enabled.get():
+            return
         self.current = release
         self.pending = None
-        if release.newer:
-            self.badge.config(text=f"新版本 {release.tag}")
-            self.badge.pack(side="left")
+        if release.newer and self.enabled.get():
+            self.badge.config(text="查看新公告")
+            self.badge.pack(side="right", padx=px(8))
             if self.seen != release.tag and not manual:
                 self.app.log(
-                    f"发现新版本 {release.tag} · {release.title}，可点击顶部新版本按钮查看公告。"
+                    f"发现新版本 {release.tag} · {release.title}，可在右上角设置中查看公告。"
                 )
                 self.pending = release
                 self.announce()
@@ -101,7 +140,7 @@ class UpdateCenter:
         if self.retry:
             self.root.after_cancel(self.retry)
             self.retry = None
-        if not self.pending:
+        if not self.enabled.get() or not self.pending:
             return
         try:
             focus = self.root.focus_get()
@@ -176,7 +215,8 @@ class UpdateCenter:
         if release.newer and self.seen != release.tag:
             self.seen = release.tag
             try:
-                write_json(self.state, {RELEASE_REPO: self.seen})
+                self.saved[RELEASE_REPO] = self.seen
+                write_json(self.state, self.saved)
             except OSError:
                 logging.warning("无法保存公告已读状态")
 

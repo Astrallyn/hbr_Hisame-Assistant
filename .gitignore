@@ -15,6 +15,7 @@
 !/launcher/
 /launcher/*
 !/launcher/Launcher.cs
+!/launcher/app.manifest
 !/launcher/build.ps1
 !/data/
 /data/*
@@ -22,6 +23,8 @@
 !/data/spiral/
 /data/spiral/*
 !/data/spiral/spiral.json
+!/data/spiral/cn_maps.json
+!/data/spiral/cn_faces.npz
 !/templates/
 /templates/*
 !/templates/od/

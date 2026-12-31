@@ -6,6 +6,7 @@ from typing import Callable, Generator
 from .settings import BASIC, MODES, ORBS
 from .skirmish import entry as skirmish_entry
 from .skirmish_cycle import AutoCards, cycles
+from .spiral_team import ReadTraits, SpiralFight
 
 END = ("prompt", "result")
 
@@ -177,15 +178,17 @@ class Hooks:
     skirmish_start: Callable = skirmish_entry
     # 生成器签名为 (cfg, skills, index)，仅在确认本轮结算后正常返回。
     spiral_round: Callable | None = None
+    spiral_scan_team: Callable[[str], tuple[str, ...]] | None = None
+    spiral_read_traits: Callable[[object, tuple[str, ...]], list[tuple[int, int]]] | None = None
 
     def ensure_ready(self, cfg):
         if cfg.is_spiral and self.spiral_round is None:
-            raise RuntimeError("梦幻螺旋暂仅支持配置，尚未接入执行流程")
+            raise RuntimeError("梦幻螺旋整轮探索尚未接入，请在梦幻螺旋设置中进入选层页或开启道中辅助")
 
 
 def plan(
     cfg, skills, progress, hooks=Hooks(), *, completed=0, elapsed=None, finish_due=None
-) -> Generator[Step | BasicAttack | AutoCards, str, None]:
+) -> Generator[Step | BasicAttack | AutoCards | SpiralFight | ReadTraits, object, None]:
     if cfg.is_spiral:
         hooks.ensure_ready(cfg)
         for index in range(completed + 1, cfg.rounds + 1):

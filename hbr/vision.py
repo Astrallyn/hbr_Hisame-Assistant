@@ -24,7 +24,7 @@ def labels(cfg, skills):
     entries["orb"] = [cfg.orb]
     entries["item"] = [cfg.item]
     entries.update(auto_on=[], auto_off=[])
-    if cfg.is_skirmish and cfg.strategy != "战斗轴":
+    if cfg.is_spiral or (cfg.is_skirmish and cfg.strategy != "战斗轴"):
         return entries
     for action in cfg.axis:
         n = action.turn
@@ -54,7 +54,7 @@ def identity(cfg, key):
 
 def required(cfg):
     keys = []
-    if cfg.strategy == "战斗轴":
+    if not cfg.is_spiral and cfg.strategy == "战斗轴":
         for a in cfg.axis:
             if a.target:
                 keys.append(f"target_{a.target}")

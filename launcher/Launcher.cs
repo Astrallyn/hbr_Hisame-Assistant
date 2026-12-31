@@ -7,12 +7,18 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("绯雨小助手")]
 [assembly: AssemblyProduct("绯雨小助手")]
 [assembly: AssemblyDescription("绯雨小助手 · 源码启动器")]
-[assembly: AssemblyVersion("1.0.0.0")]
 
 internal static class Launcher
 {
     private static string FindPython(string folder)
     {
+        string runtime = Path.Combine(folder, "runtime");
+        if (Directory.Exists(runtime))
+        {
+            string bundled = Path.Combine(runtime, "pythonw.exe");
+            if (File.Exists(bundled)) return bundled;
+            throw new FileNotFoundException("免安装运行库不完整。请从同版本完整目录恢复 runtime 文件夹。");
+        }
         string local = Path.Combine(folder, ".venv", "Scripts", "pythonw.exe");
         if (File.Exists(local)) return local;
 
@@ -28,7 +34,7 @@ internal static class Launcher
             if (File.Exists(candidate)) return candidate;
         }
         throw new FileNotFoundException(
-            "找不到 pythonw.exe。请检查 Python 的 PATH 设置或项目的 .venv 虚拟环境。");
+            "未找到运行环境。请使用包含 runtime 的免安装完整目录，或为源码版配置 Python。");
     }
 
     [STAThread]
@@ -50,6 +56,13 @@ internal static class Launcher
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
+            if (Directory.Exists(Path.Combine(folder, "runtime")))
+            {
+                start.EnvironmentVariables.Remove("PYTHONHOME");
+                start.EnvironmentVariables.Remove("PYTHONPATH");
+                start.EnvironmentVariables["TCL_LIBRARY"] = Path.Combine(folder, "runtime", "tcl", "tcl8.6");
+                start.EnvironmentVariables["TK_LIBRARY"] = Path.Combine(folder, "runtime", "tcl", "tk8.6");
+            }
             using (Process app = Process.Start(start))
             {
                 // 只检查启动阶段的错误，不常驻，也不接管助手的退出和关机逻辑。

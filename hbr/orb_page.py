@@ -28,6 +28,6 @@ def valid_page(screen, key):
     if key == "home":
         return any(w == "战斗" and x > 935 and y > 610 for w, x, y in marks)
     if key == "orb_menu":
-        return any(w in ("超高阶任务", "竞技场", "棱镜战", "前往记忆之庭") for w, _, _ in marks)
+        return any(w in ("超高阶任务", "竞技场", "棱镜战", "前往记忆之庭", "enhance", "宝石棱镜战") for w, _, _ in marks)
     tabs = {x // 288 for w, x, y in marks if w.startswith("光球boss") and 105 <= y <= 150}
     return len(tabs) >= 3 and any(w in ("光球boss", "orbboss") and y < 90 for w, _, y in marks)

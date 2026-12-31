@@ -10,8 +10,8 @@ from copy import deepcopy
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 
-from . import APP_ICON, APP_NAME, APP_VERSION
-from .update_ui import UpdateCenter
+from . import APP_ICON, APP_ID, APP_NAME, APP_VERSION
+from .preferences import Preferences
 from .appearance import Checkbutton, Text
 from .ui_kit import (
     theme,
@@ -35,9 +35,7 @@ from .settings import (
     MODES,
     SKIRMISH,
     SPIRAL,
-    SPIRAL_FLOORS,
-    SPIRAL_ITEMS,
-    SPIRAL_MULTIPLIERS,
+    TASK_MODES,
     BY_COUNT,
     BY_TIME,
     LOOP_MODES,
@@ -59,15 +57,19 @@ from .shutdown import ShutdownPanel, GRACE_SECONDS
 from .vision import required, template_path
 from .calibrate import Calibration, NAMES
 from .axis_ui import AxisEditor
+from .spiral_cards import ranks
 from .axis_paging import paging_note
 from .task_combat import TaskCombat, checked_axis
 from .spiral_cards_ui import CardEditor
+from .spiral_team_ui import TeamPanel
+from .spiral_page import SpiralPage
 
 
 class App:
-    def __init__(self, root):
+    def __init__(self, root, extra_pages=()):
         self.root = root
-        root.title(APP_NAME)
+        self.extra_pages = tuple(extra_pages)
+        root.title(f"{APP_NAME} v{APP_VERSION}")
         try:
             # 同时设置主窗口和后续的增益卡、关机倒计时等子窗口。
             root.iconbitmap(default=str(APP_ICON))
@@ -88,7 +90,7 @@ class App:
         self.vars = {
             k: tk.StringVar(value=str(v))
             for k, v in asdict(self.cfg).items()
-            if k not in ("axis", "axis_doc", "spiral_card_priority")
+            if k not in ("axis", "axis_doc", "spiral_card_priority", "spiral_combat", "spiral_order", "spiral_route", "spiral_fallback_items")
         }
         self.spiral_priority = list(self.cfg.spiral_card_priority)
         self.status = tk.StringVar(value="待命")
@@ -96,7 +98,7 @@ class App:
         self.battle_count = tk.StringVar(value="0 次")
         self.live = tk.BooleanVar(value=False)
         self.build()
-        self.show(0)
+        self.show(self.spiral_index if self.cfg.is_spiral else 0)
         self.update_summary()
         self.log("已载入国服技能库。默认演练模式，不连接游戏。")
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -110,7 +112,8 @@ class App:
         label(top, f"   /   {APP_NAME}  v{APP_VERSION}", 12, "#9EB5CB").pack(
             side="left"
         )
-        self.updates = UpdateCenter(self, top)
+        self.preferences = Preferences(self, top)
+        self.updates = self.preferences.updates
         label(top, "●", 11, "#56DAC6").pack(side="right")
         label(top, color=CARD, bold=True, textvariable=self.status).pack(
             side="right", padx=px(9)
@@ -118,19 +121,13 @@ class App:
         nav = frame(self.root, CARD, padx=px(20), pady=px(8))
         nav.pack(fill="x")
         self.tabs = []
-        for i, name in enumerate(("任务控制", "战斗轴", "识别校准")):
+        names = ("任务控制", "战斗轴", "识别校准", SpiralPage.title)
+        self.spiral_index = names.index(SpiralPage.title)
+        for i, name in enumerate(names + tuple(page.title for page in self.extra_pages)):
             b = button(nav, name, lambda idx=i: self.show(idx))
             b.pack(side="left", padx=(0, px(6)))
             self.tabs.append(b)
         button(nav, "保存配置", self.save, "secondary").pack(side="right")
-        skin = self.root.appearance
-        self.background_button = button(
-            nav,
-            "",
-            lambda: skin.menu(self.background_button),
-            textvariable=skin.caption,
-        )
-        self.background_button.pack(side="right", padx=(px(8), px(8)))
         label(nav, "国服   /   单窗口   /   1280 × 720", 9, MUTED).pack(
             side="right", padx=px(16)
         )
@@ -164,8 +161,14 @@ class App:
         for page in self.pages:
             page.grid(row=0, column=0, sticky="nsew")
         self.dashboard(self.pages[0])
+        self.spiral_page = SpiralPage(self.pages[self.spiral_index], self)
         self.axis = AxisEditor(self.pages[1], self)
+        self.editors = (self.axis, *self.spiral_page.battles.editors.values())
         self.cal = Calibration(self.pages[2], self)
+        self.extensions = [
+            page(self.pages[index], self)
+            for index, page in enumerate(self.extra_pages, start=len(names))
+        ]
         for k in (
             "count",
             "mode",
@@ -185,8 +188,8 @@ class App:
         page.rowconfigure(0, weight=1)
         left = card(page)
         left.grid(row=0, column=0, sticky="nsew", padx=(0, px(12)))
-        right = frame(page)
-        right.grid(row=0, column=1, sticky="nsew")
+        # 两个任务页共用进度、运行日志与战斗控制区，切换时保持滚动位置。
+        self.runtime = right = frame(page.master)
         line = frame(left)
         line.pack(fill="x")
         label(line, "任务设置", 14, bold=True).pack(side="left")
@@ -204,7 +207,7 @@ class App:
         self.input_picker = f("input_mode", "输入方式", 0, 4, INPUT_MODES, span=2)
         self.input_picker.bind("<<ComboboxSelected>>", lambda _: self.mode_change())
         self.refresh_windows(False)
-        f("mode", "任务类型", 1, 0, MODES)
+        self.task_picker = f("mode", "任务类型", 1, 0, TASK_MODES)
         self.count_input = f("count", "循环次数 · 单场固定为 1", 1, 3)
         self.loop_input = f("loop_mode", "循环方式", 1, 3, LOOP_MODES)
         self.limit_input = f("count", "循环次数", 2, 0)
@@ -224,21 +227,6 @@ class App:
             True,
         )
         self.orb_fields = (orb.master, item.master, multiplier.master)
-        self.spiral_fields = (
-            f("spiral_item", "消耗道具", 2, 0, SPIRAL_ITEMS),
-            f(
-                "spiral_multiplier",
-                "奖励倍率 · max 最高 5 倍",
-                2,
-                3,
-                SPIRAL_MULTIPLIERS,
-            ),
-            f("spiral_start_floor", "开始层数", 3, 0, SPIRAL_FLOORS),
-        )
-        self.card_picker = button(form, "", self.edit_spiral_cards, "secondary")
-        self.card_picker.grid(
-            row=3, column=3, columnspan=3, sticky="sew", padx=px(5), pady=px(4)
-        )
         self.drill_info = frame(form, PALE, padx=px(12), pady=px(6))
         self.drill_info.grid(
             row=3,
@@ -271,6 +259,7 @@ class App:
         first = frame(summary)
         first.pack(fill="x")
         label(first, "任务进度", 13, bold=True).pack(side="left")
+        self.team_panel = TeamPanel(first, self)
         label(first, size=16, color=TEAL, bold=True, textvariable=self.progress).pack(
             side="right"
         )
@@ -313,6 +302,15 @@ class App:
         self.console.tag_configure("time", foreground=self.root.appearance.color(MUTED))
         self.console.pack(fill="both", expand=True)
 
+    def show_spiral_maps(self):
+        from .spiral_maps import catalog
+        from .spiral_maps_ui import MapBrowser
+
+        try:
+            return MapBrowser(self.root, catalog())
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            messagebox.showerror("读取国服地图失败", str(exc), parent=self.root)
+
     def edit_spiral_cards(self):
         try:
             return CardEditor(self.root, self.spiral_priority, self.set_spiral_cards)
@@ -323,7 +321,7 @@ class App:
         self.spiral_priority = priority
         self.update_summary()
         self.log(
-            f"梦幻螺旋 · 已应用 {len(priority)} 张优先增益卡。点击「保存配置」保留顺序。"
+            f"梦幻螺旋 · 已应用 {len(ranks(priority))} 张优先增益卡，共 {len(priority)} 级。点击「保存配置」保留顺序。"
         )
 
     def mode_change(self):
@@ -339,7 +337,7 @@ class App:
                 self.shutdown.sync()
                 self.begin.config(text="检查配置")
                 self.notice.config(
-                    text="梦幻螺旋暂仅支持配置，不会操作游戏或消耗道具。"
+                    text="点击「一键循环」或按开始快捷键运行，分步操作可单独使用。"
                 )
                 return
         live = self.live.get()
@@ -353,6 +351,8 @@ class App:
     def refresh_windows(self, notify=True):
         names = [t for _, t in windows()]
         self.title_input["values"] = names
+        if hasattr(self, "spiral_page"):
+            self.spiral_page.window["values"] = names
         if notify:
             self.log(f"找到 {len(names)} 个符合尺寸的窗口，请从列表选择准确标题")
 
@@ -361,16 +361,15 @@ class App:
         mode = self.vars["mode"].get()
         entry = mode == SKIRMISH
         spiral = mode == SPIRAL
+        self.spiral_page.refresh()
         if spiral:
-            count = len(self.spiral_priority)
-            self.card_picker.config(
-                text=f"优先增益卡 · 已选 {count} 张" if count else "选择优先增益卡"
-            )
+            self.team_panel.launch.pack(side="left", padx=px(9))
+        else:
+            self.vars["last_task_mode"].set(mode)
+            self.team_panel.launch.pack_forget()
         loop = self.vars["loop_mode"].get()
         for widget, visible in (
-            *((box, not entry and not spiral) for box in self.orb_fields),
-            *((picker.master, spiral) for picker in self.spiral_fields),
-            (self.card_picker, spiral),
+            *((box, not entry) for box in self.orb_fields),
             (self.count_input.master, not entry),
             (self.loop_input.master, entry),
             (self.drill_info, entry),
@@ -404,27 +403,26 @@ class App:
         else:
             self.battle_row.pack_forget()
         self.battle_count.set("0 次")
-        self.progress.set("0 / " + qty)
+        self.progress.set("待命" if spiral else "0 / " + qty)
         self.bar["value"] = 0
         orb = self.vars["orb"].get()
         name = f"BOSS {ORBS.get(orb, '')}   /   {orb}" if mode == MODES[0] else mode
         if spiral:
             reward = self.vars["spiral_multiplier"].get()
+            items = " → ".join(self.spiral_page.items)
             name = (
-                f"{SPIRAL} · 第 {self.vars['spiral_start_floor'].get()} 层"
-                f" · {self.vars['spiral_item'].get()} · "
+                f"{SPIRAL} · {self.vars['spiral_start_floor'].get()}F · {items} · "
                 + ("max" if reward == "max" else f"×{reward}")
             )
+            if self.spiral_page.route.enabled:
+                name = f"自定义路线 · 51F · {items} · 按各局倍率"
         strategy = self.vars["strategy"].get()
         active = self.axis.active
         if active and strategy == "战斗轴" and not spiral:
             strategy += " / " + active["name"][:18]
-        self.summary.config(text=f"{name}   ·   {strategy}")
+        self.summary.config(text=name if spiral else f"{name}   ·   {strategy}")
         self.help.config(
             text={
-                SPIRAL: "点击「检查配置」可核对选项，点击右上角「保存配置」供下次使用。"
-                if self.hooks.spiral_round is None
-                else "每轮按所选层数、道具和倍率进入迷宫。",
                 SKIRMISH: "从主界面或演习难度页开始。每轮回到难度页后直接开始下一轮，无需返回主界面。",
                 MODES[
                     0
@@ -439,7 +437,16 @@ class App:
         )
 
     def show(self, index):
-        if index == 0:
+        if index == self.spiral_index:
+            self.spiral_page.overview()
+        if index in (0, self.spiral_index):
+            mode = self.vars["mode"]
+            if index == self.spiral_index and mode.get() != SPIRAL:
+                self.vars["last_task_mode"].set(mode.get())
+                mode.set(SPIRAL)
+            elif index == 0 and mode.get() == SPIRAL:
+                previous = self.vars["last_task_mode"].get()
+                mode.set(previous if previous in TASK_MODES else TASK_MODES[0])
             self.combat.refresh()
         if index == 2:
             try:
@@ -448,15 +455,25 @@ class App:
                 return messagebox.showerror("检查配置", str(exc))
         for i, t in enumerate(self.tabs):
             t.config(bg=PALE if i == index else CARD, fg=TEAL if i == index else MUTED)
-        self.pages[index].tkraise()
+        page = self.pages[index]
+        for task_page in (self.pages[0], self.spiral_page.page):
+            if task_page is page:
+                task_page.grid()
+            else:
+                task_page.grid_remove()
+        page.tkraise()
+        if index in (0, self.spiral_index):
+            self.runtime.grid(in_=page, row=0, column=1, sticky="nsew")
+            self.runtime.tkraise()
+        else:
+            self.runtime.grid_forget()
 
     def snapshot(self):
         values = {k: v.get().strip() for k, v in self.vars.items()}
         if values["mode"] in (SKIRMISH, SPIRAL):
             # 不让隐藏的光球选项影响进场，也不覆盖用户之前有效的设置。
             if (
-                values["mode"] == SKIRMISH
-                and values["loop_mode"] != BY_COUNT
+                (values["mode"] == SPIRAL or values["loop_mode"] != BY_COUNT)
                 and (
                     not values["count"].isdecimal()
                     or not 1 <= int(values["count"]) <= 9999
@@ -494,7 +511,7 @@ class App:
             except ValueError:
                 raise ValueError("次数与超时时间必须填写整数") from None
         active = self.axis.active
-        if values["strategy"] == "战斗轴":
+        if values["mode"] != SPIRAL and values["strategy"] == "战斗轴":
             if active:
                 active = checked_axis(active, self.data["skills"])
             elif not self.axis.actions:
@@ -507,7 +524,11 @@ class App:
             **values,
             axis=list(self.axis.actions),
             axis_doc=active,
-            spiral_card_priority=self.spiral_priority.copy(),
+            spiral_card_priority=deepcopy(self.spiral_priority),
+            spiral_combat=self.combat.spiral_profiles(),
+            spiral_order=deepcopy(self.spiral_page.battles.order.plan),
+            spiral_route=self.spiral_page.route_snapshot(values["mode"] == SPIRAL),
+            spiral_fallback_items=list(self.spiral_page.fallback_items),
         ).validate(self.data["skills"])
 
     def save(self):
@@ -549,33 +570,93 @@ class App:
         if self.busy or self.control:
             return self.log("任务中暂不更新数据")
         self.busy = True
-        self.axis.refresh.config(state="disabled", text="同步中…")
+        for editor in self.editors:
+            editor.refresh.config(state="disabled", text="同步中…")
 
         def done(data):
             self.busy = False
-            self.axis.refresh.config(state="normal", text="同步数据")
+            for editor in self.editors:
+                editor.refresh.config(state="normal", text="同步数据")
             if isinstance(data, str):
                 return self.fail("同步失败，保留旧缓存。\n" + data)
             self.data = data
-            self.axis.populate()
-            self.axis.render()
+            for editor in self.editors:
+                editor.populate()
+                editor.render()
             self.log(f"同步成功，共 {len(data['skills'])} 条技能")
 
         self.background(sync, done, done)
 
     def begin_run(self, cfg, shutdown_minutes=None):
         self.running_cfg = cfg
+        self.mode_at_start = self.vars["mode"].get()
         self.control = Control()
         self.shutdown.begin(shutdown_minutes)
         self.active_keys = (cfg.start_key, cfg.pause_key, cfg.stop_key)
         self.begin.config(state="disabled")
         self.input_picker.config(state="disabled")
+        self.spiral_page.refresh()
         self.live_check.config(state="disabled")
-        self.axis.trial_button.config(state="disabled")
-        self.axis.trial_picker.config(state="disabled")
+        for editor in self.editors:
+            editor.trial_button.config(state="disabled")
+            editor.trial_picker.config(state="disabled")
         self.combat.refresh()
+        self.team_panel.refresh()
 
-    def start_trial(self, doc, name):
+    def start_spiral(self, action):
+        from .runner import Live
+        from .spiral_field import run_tool
+
+        if self.control or self.busy or self.confirming:
+            return
+        self.confirming = True
+        try:
+            cfg = self.snapshot()
+            if not cfg.is_spiral:
+                return
+            if action == "cycle":
+                from .spiral_cycle import confirmation
+
+                desc = confirmation(cfg, self.data["skills"])
+            elif action == "enter":
+                desc = "从主界面进入梦幻螺旋，停在选层页。请手动选择层数和入场消耗。"
+            else:
+                desc = "处理当前拾取、增益卡和饰品提示。请核对奖励倍率。"
+                if action == "assist":
+                    desc = f"{cfg.combat_description}\n请从设置的起始层入场后开启辅助。跑图已开时会重新选择模式。"
+                    desc += f"\nBOSS 前补给 · {cfg.spiral_supply}\nNORMAL 按优先级选卡和替换，FULL 由游戏选卡。停止辅助不会关闭游戏 AUTO。"
+                    desc += "\n根据换层画面识别 55F 起每 5 层的 BOSS，请留意首次进战时 AUTO 的切换。"
+            if not messagebox.askokcancel(
+                "梦幻螺旋实机操作",
+                f"{cfg.title} · {cfg.input_mode}\n{desc}\n\n{INPUT_NOTES[cfg.input_mode]}"
+                f"\n{cfg.pause_key} 暂停或继续 · {cfg.stop_key} 停止",
+                parent=self.root,
+            ):
+                return
+        except Exception as exc:
+            return self.fail(str(exc))
+        finally:
+            self.confirming = False
+        self.live.set(True)
+        self.begin_run(cfg)
+        self.status.set("梦幻螺旋实机运行")
+        self.notice.config(text=f"螺旋实机 · {cfg.pause_key} 暂停或继续 · {cfg.stop_key} 停止")
+        self.log(desc)
+        journal = self.team_panel.journal(cfg.title, fresh=action == "cycle")
+
+        def job():
+            try:
+                driver = Live(cfg, self.data["skills"], self.control,
+                              lambda s: self.jobs.put((self.report, s)))
+                driver.journal = journal
+                return run_tool(driver, action, self.data["skills"],
+                                lambda p: self.jobs.put((self.set_progress, p)))
+            except Stopped:
+                return "已手动停止 · 请核对游戏内 AUTO 状态"
+
+        self.background(job, self.finish, lambda s: self.finish("螺旋辅助已停止 · " + s))
+
+    def start_trial(self, doc, name, editor):
         from .axis_trial import trial_settings, run_trial
 
         if self.control or self.busy or self.confirming:
@@ -584,7 +665,7 @@ class App:
         try:
             skills = self.data["skills"]
             values = {k: v.get() for k, v in self.vars.items()}
-            values["input_mode"] = self.axis.trial_mode.get()
+            values["input_mode"] = editor.trial_mode.get()
             cfg = trial_settings(doc, skills, values)
             count = len(cfg.axis_doc["turns"])
             note = INPUT_NOTES[cfg.input_mode]
@@ -613,7 +694,7 @@ class App:
         self.testing = True
         self.begin_run(cfg)
         self.status.set("正在检测战斗界面")
-        self.axis.trial_button.config(text="测试中…")
+        editor.trial_button.config(text="测试中…")
         self.notice.config(
             text=f"实机测试中  ·  {cfg.pause_key} 暂停或继续  ·  {cfg.stop_key} 停止"
         )
@@ -644,7 +725,8 @@ class App:
             cfg = self.snapshot()
             if cfg.is_spiral and self.hooks.spiral_round is None:
                 self.log(
-                    f"配置检查通过 · {self.summary.cget('text')} · 优先增益卡 {len(cfg.spiral_card_priority)} 张 · 未启动任务"
+                    f"配置检查通过 · {self.summary.cget('text')} · {cfg.combat_description}"
+                    f" · 优先增益卡 {len(ranks(cfg.spiral_card_priority))} 张 · 未启动任务"
                 )
                 return
             live = self.live.get()
@@ -662,7 +744,7 @@ class App:
                     return messagebox.showwarning(
                         "先完成校准", "请框选以下目标\n" + "、".join(missing)
                     )
-                desc = f"{cfg.title}  /  {cfg.mode}  /  {cfg.loop_description}  /  {cfg.strategy}"
+                desc = f"{cfg.title}  /  {cfg.mode}  /  {cfg.loop_description}  /  {cfg.combat_description}"
                 if cfg.is_skirmish:
                     desc += (
                         "\n从主界面或演习页开始，每轮选择难度 1 和当前最大可选票数。"
@@ -675,7 +757,7 @@ class App:
                     elif cfg.strategy == "AUTO":
                         desc += "\n前四场由游戏 AUTO 操作。第四场选卡时关闭 AUTO，手选第一张卡。"
                 elif cfg.is_spiral:
-                    desc += f"\n从第 {cfg.spiral_start_floor} 层开始 · {cfg.spiral_item} · 倍率 {cfg.spiral_multiplier}"
+                    desc += f"\n从第 {cfg.spiral_start_floor} 层开始 · {cfg.spiral_item_description} · 倍率 {cfg.spiral_multiplier}"
                 elif cfg.mode == MODES[0]:
                     reward = (
                         f"max（每场按持有数计算，最高 {ORB_MAX_MULTIPLIER} 倍）"
@@ -697,7 +779,7 @@ class App:
                             desc += "正式任务可能消耗道具，请先核对任务设置。"
                 if cfg.schedule:
                     desc += f"\n预约至下一个 {cfg.schedule}，仅运行一次"
-                if cfg.strategy == "战斗轴":
+                if not cfg.is_spiral and cfg.strategy == "战斗轴":
                     if cfg.axis_doc:
                         desc += f"\n已启用 {cfg.axis_doc['name']} · {len(cfg.axis_doc['turns'])} 行。将按轴自动换人、选择技能并触发 OD。"
                     desc += "\n请确保游戏 AUTO 已关闭且角色与技能配置正确。"
@@ -723,7 +805,7 @@ class App:
             self.confirming = False
         self.cfg = cfg
         self.begin_run(cfg, minutes)
-        self.show(0)
+        self.show(self.spiral_index if cfg.is_spiral else 0)
         self.status.set(
             "已预约" if cfg.schedule and live else ("实机运行" if live else "演练中")
         )
@@ -731,13 +813,15 @@ class App:
         self.log(
             ("实机" if live else "模拟演练")
             + f" · {cfg.mode} · {cfg.loop_description} · {cfg.input_mode} · "
-            + cfg.strategy
+            + cfg.combat_description
             + (
                 f" · {cfg.axis_doc['name']}"
-                if cfg.strategy == "战斗轴" and cfg.axis_doc
+                if not cfg.is_spiral and cfg.strategy == "战斗轴" and cfg.axis_doc
                 else ""
             )
         )
+
+        members = self.team_panel.begin(cfg.title) if cfg.is_spiral and live else ()
 
         def job():
             try:
@@ -751,6 +835,10 @@ class App:
                     ),
                     live,
                     hooks=self.hooks,
+                    spiral_members=members,
+                    on_traits=lambda batch: self.jobs.put(
+                        (self.team_panel.receive, batch)
+                    ),
                 )
                 if cfg.is_skirmish:
                     return (
@@ -800,7 +888,10 @@ class App:
                 f"{battles} 次" if self.live.get() else "0 次（演练不计入）"
             )
         if n is None:
-            if self.running_cfg.loop_mode == BY_TIME:
+            if self.running_cfg.is_spiral:
+                self.progress.set(f"{i} 局 / ∞")
+                self.bar.config(maximum=1, value=0)
+            elif self.running_cfg.loop_mode == BY_TIME:
                 self.update_timer()
             else:
                 self.progress.set(f"{i} 轮 / ∞")
@@ -835,14 +926,20 @@ class App:
         self.live_check.config(state="normal")
         self.pause.config(text="暂停", state="normal")
         self.control = None
+        self.spiral_page.refresh()
         self.shutdown.reset()
-        self.axis.trial_button.config(state="normal", text="测试战斗轴")
-        self.axis.trial_picker.config(state="readonly")
+        for editor in self.editors:
+            editor.trial_button.config(state="normal", text="测试战斗轴")
+            editor.trial_picker.config(state="readonly")
         self.combat.refresh()
+        self.team_panel.refresh()
         if not self.testing:
             self.live.set(False)
         self.testing = False
-        self.mode_change()
+        if self.vars["mode"].get() != self.mode_at_start:
+            self.update_summary()
+        else:
+            self.mode_change()
 
     def toggle(self):
         if self.control and not self.shutdown.pending:
@@ -861,7 +958,8 @@ class App:
         if self.shutdown.pending:
             self.shutdown.cancel()
             return
-        self.axis.cancel_read.set()
+        for editor in self.editors:
+            editor.cancel_read.set()
         if self.control:
             self.control.stop.set()
             self.status.set("停止中")
@@ -896,8 +994,15 @@ class App:
                     self.stop()
                 elif keys[1] in down:
                     self.toggle()
-                elif keys[0] in down:
-                    self.start()
+                elif keys[0] in down and self.root.grab_current() is None:
+                    if self.vars["mode"].get() == SPIRAL:
+                        if (
+                            self.spiral_page.left.winfo_manager() == "grid"
+                            and self.spiral_page.page.winfo_manager() == "grid"
+                        ):
+                            self.start_spiral("cycle")
+                    else:
+                        self.start()
             self.shutdown.tick()
         finally:
             self.tick_job = self.root.after(75, self.tick)
@@ -905,21 +1010,22 @@ class App:
     def close(self):
         if self.shutdown.pending:
             self.shutdown.cancel()
-        if self.axis.read_button["state"] == "disabled":
-            self.axis.cancel_read.set()
-            return self.log("正在停止采集，请等待后关闭并检查游戏站位。")
-        if not self.axis.discard():
+        for editor in self.editors:
+            if editor.read_button["state"] == "disabled":
+                editor.cancel_read.set()
+                return self.log("正在停止采集，请等待后关闭并检查游戏站位。")
+        if not all(editor.discard() for editor in self.editors):
             return
         self.stop()
         self.root.destroy()
 
 
-def main():
+def main(extra_pages=()):
     import ctypes
 
     dpi_aware()
     # 让任务栏按助手分组，避免沿用 pythonw 的图标。
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("HBR.Feiyu.Assistant")
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
     logging.basicConfig(
         handlers=[
             RotatingFileHandler(
@@ -931,7 +1037,7 @@ def main():
     )
     root = tk.Tk()
     try:
-        App(root)
+        App(root, extra_pages)
     except Exception as exc:
         logging.exception("启动失败")
         messagebox.showerror(

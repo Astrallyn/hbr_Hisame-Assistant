@@ -41,7 +41,8 @@ class Release:
 
     @property
     def newer(self):
-        return version_number(self.tag) > version_number(APP_VERSION)
+        remote, local = version_number(self.tag), version_number(APP_VERSION)
+        return remote[0] == local[0] and remote > local
 
     @property
     def url(self):
@@ -56,7 +57,8 @@ def parse_release(repo, data, *, from_manifest=False):
     if not isinstance(data, dict) or data.get("draft") or data.get("prerelease"):
         raise ValueError("暂未查到可用的正式版本。")
     tag = data.get("tag_name")
-    version_number(tag)
+    if version_number(tag)[0] != version_number(APP_VERSION)[0]:
+        raise ValueError("暂未找到适用于当前系列的更新公告。")
 
     def plain(key):
         value = data.get(key)

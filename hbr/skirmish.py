@@ -162,8 +162,9 @@ def detect(page):
         if one("要跳过战斗吗", 495, 153, 778, 212):
             return skip(page)
         return
-    if hits.get("home") and one("战斗", 950, 620, 1050, 697):
-        hits["battle_menu"] = (997, 641)
+    battle = one("战斗", 940, 610, 1095, 697)
+    if hits.get("home") and battle:
+        hits["battle_menu"] = (battle[0], 641)
     if (
         one("炽天使", 740, 185, 915, 237)
         and one("遭遇战演习", 740, 230, 940, 288)

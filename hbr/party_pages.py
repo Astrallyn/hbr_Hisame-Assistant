@@ -12,6 +12,7 @@ from .party_read import (
     row,
     face,
     panel,
+    panel_scores,
     command_page,
     exchanged,
     template,
@@ -19,6 +20,7 @@ from .party_read import (
     similarity,
 )
 from .party_data import assemble, TEAMS
+from .skill_elements import badge_strip, element
 from .window import pressed
 from time import monotonic
 from datetime import datetime
@@ -80,7 +82,86 @@ def same_name(a, b):
     return similarity(a[:, :215], b[:, :215])
 
 
-def scan(title="HeavenBurnsRed", progress=print, cancelled=lambda: False):
+def ring_score(frame, x, y, right=False):
+    """在小范围内匹配光圈形状，兼容发光强度变化和几像素的偏移。"""
+    ring = template("ring")
+    if right:
+        ring = cv2.flip(ring, 1)
+    area = frame[y - 40 : y + 40, x - 24 : x + 24]
+    return float(cv2.matchTemplate(area, ring, cv2.TM_CCOEFF_NORMED).max())
+
+
+def scan_focus(frame):
+    # 普攻和技能均有弧形光圈。光圈可能被技能切换图标遮住。
+    default = max(ring_score(frame, 58, 432), ring_score(frame, 257, 432, True))
+    scores = [
+        ring_score(frame, x, y, True)
+        for x, y in ((1237, 196), (1215, 320), (1192, 443))
+    ]
+    if default >= 0.56 and max(scores) < 0.65:
+        return 0
+    if max(scores) >= 0.65:
+        return 1 + int(np.argmax(scores))
+    return selected_line(frame) or None
+
+
+def title_matches(frame, line, reference, old_line):
+    # 滚动后同一技能在不同行的绘制位置略有偏差。
+    area = title_strip(frame, line)[:, :230]
+    text = title_strip(reference, old_line)[4:-4, 8:222]
+    return cv2.matchTemplate(area, text, cv2.TM_CCOEFF_NORMED).max() >= 0.90
+
+
+def same_page(frame, reference):
+    return all(title_matches(frame, k, reference, k) for k in (1, 2, 3))
+
+
+def default_restored(first, before, frame):
+    # 特殊默认技能的按钮可能比“通常攻击”更宽。用本角色初始截图复核，
+    # 只认相对上一项重新出现的光圈，排除一直相同的立绘背景。
+    for x in (42, 239):
+        initial = first[399:465, x : x + 36]
+        old, current = (
+            cv2.matchTemplate(
+                pic[394:470, x - 6 : x + 42], initial, cv2.TM_CCOEFF_NORMED
+            ).max()
+            for pic in (before, frame)
+        )
+        if current > 0.83 and current - old > 0.12:
+            return True
+    return False
+
+
+def scan_step(first, before, frame, count, focus):
+    """返回已确认的可见行，0 表示回到默认行动，None 表示继续观测。"""
+    if count >= 3 and all(title_matches(frame, k, before, k + 1) for k in (1, 2)):
+        # 右侧光圈被遮挡时，用连续两项上移和底部新标题确认前进一项。
+        if not title_matches(frame, 3, before, 3) and focus in (3, None):
+            return 3
+        return None
+    if count and focus in (0, None):
+        at_top = same_page(frame, first)
+        if count > 3 and at_top and not same_page(before, first):
+            return 0
+        if (at_top or same_page(frame, before)) and (
+            focus == 0 or default_restored(first, before, frame)
+        ):
+            return 0
+    if count < 3 and same_page(frame, before):
+        if focus == count + 1:
+            return focus
+        if (
+            count == 0
+            and focus is None
+            and switch_icon(frame, 1, template("switch"))[0] > 0.81
+        ):
+            return 1
+    return None
+
+
+def scan(
+    title="HeavenBurnsRed", progress=print, cancelled=lambda: False, *, spiral=False
+):
     key = datetime.now().strftime("read_%Y%m%d_%H%M%S_%f")
     source = TEAMS / "samples" / key
     source.mkdir(parents=True, exist_ok=False)
@@ -118,13 +199,38 @@ def scan(title="HeavenBurnsRed", progress=print, cancelled=lambda: False):
             raise RuntimeError("指令页未确认")
         return f
 
-    def skill_page(ref):
-        f = check()
-        if not panel(f) or similarity(f[85:345, 15:310], ref[85:345, 15:310]) < 0.82:
-            raise RuntimeError("技能面板或角色不符")
-        return f
+    def wait_panel(n, reference, *, opening=False):
+        # 等候面板出现或动画结束。等待期间不重复点击头像、不发送方向键。
+        deadline = monotonic() + (3.0 if opening else 1.2)
+        while True:
+            f = check()
+            visible = panel(f)
+            if opening:
+                matched = row(f, reference)
+            else:
+                matched = similarity(f[85:345, 15:310], reference[85:345, 15:310]) >= 0.82
+            if visible and matched:
+                return f
+            if monotonic() >= deadline:
+                break
+            sleep(0.12)
+        base = f"scan{n}_panel_failed"
+        save(reference, base + "_before")
+        save(f, base)
+        header, cancel, x = panel_scores(f)
+        if not visible:
+            reason = "技能页未确认"
+        elif opening:
+            reason = "打开技能页后队伍头像不符"
+        else:
+            reason = "技能面板角色不符"
+        log(
+            f"第 {n} 位 · {reason} · 自动配置 {header:.2f} · 取消 {cancel:.2f} (x={x})"
+            f" · 截图 {source / (base + '.png')}"
+        )
+        raise RuntimeError(f"第 {n} 位角色{reason}，请回到战斗指令页后重试。")
 
-    def read_switch(pic, line, base, ref):
+    def read_switch(n, pic, line, base, ref):
         score, pt = switch_icon(pic, line, icon)
         if score < 0.81:
             if score > 0.62:
@@ -133,13 +239,13 @@ def scan(title="HeavenBurnsRed", progress=print, cancelled=lambda: False):
         before = title_strip(pic, line)
 
         def toggle():
-            f = skill_page(ref)
+            f = wait_panel(n, ref)
             confidence, now = switch_icon(f, line, icon)
             if confidence < 0.81 or max(abs(v - w) for v, w in zip(now, pt)) > 3:
                 raise RuntimeError("切换图标已变化")
             win.click(now)
             sleep(0.88)
-            return skill_page(ref)
+            return wait_panel(n, ref)
 
         save(before, base + "_before")
         log(f"{base} 识别切换图标 {score:.2f}")
@@ -147,72 +253,96 @@ def scan(title="HeavenBurnsRed", progress=print, cancelled=lambda: False):
         after = title_strip(changed, line)
         save(after, base + "_other")
         diff = same_name(before, after)
-        if diff > 0.995:
-            raise RuntimeError(f"{base} 名称未变化，停止操作，请核对技能形态")
+        first, second = (badge_strip(image, pt) for image in (pic, changed))
+        if diff > 0.995 and element(first) == element(second):
+            raise RuntimeError(f"{base} 技能名称及属性未确认变化，请核对技能形态")
         restored = toggle()
         result = title_strip(restored, line)
         save(result, base + "_restore")
         if same_name(before, result) < 0.88:
             raise RuntimeError("技能名称未复原")
+        final = badge_strip(restored, pt)
+        for phase, patch in zip(("before", "other", "restore"), (first, second, final)):
+            save(patch, base + "_" + phase + "_badge")
+        if diff > 0.995 and (not element(first) or element(first) != element(final)):
+            raise RuntimeError(f"{base} 技能属性未确认复原")
         log(f"{base} 双形态已采集并复原，名称相似度 {diff:.2f}")
 
-    def traverse(n, ref):
-        first = skill_page(ref)
-        if selected_line(first) != 0:
-            raise RuntimeError("未从默认行动开始")
-        save(first[410:454, 92:225], f"scan{n}_default")
-        for line in (1, 2, 3):
-            read_switch(skill_page(ref), line, f"scan{n}_{line:02}", ref)
-        j = 0
-        deadline = monotonic() + 60
-        while monotonic() < deadline:
-            skill_page(ref)
+    def advance(n, ref, first, count):
+        before = wait_panel(n, ref)
+        previous = min(count, 3)
+        for attempt in range(2):
             arrow(False)
             try:
                 sleep(0.065)
             finally:
                 arrow(True)
-            sleep(0.5)
-            pic = skill_page(ref)
-            line = selected_line(pic)
-            if not line:
-                sleep(0.18)
-                pic = skill_page(ref)
-                line = selected_line(pic)
-            if (
-                not line
-                and (
-                    similarity(pic[399:465, 42:78], first[399:465, 42:78]) > 0.83
-                    or similarity(pic[399:465, 239:275], first[399:465, 239:275]) > 0.83
-                    or (
-                        j >= 3
-                        and all(
-                            same_name(title_strip(pic, k), title_strip(first, k)) > 0.90
-                            for k in (1, 2, 3)
-                        )
-                        and switch_icon(pic, 1, icon)[0] < 0.81
-                    )
-                )
-                and j
-            ):
+            end = monotonic() + 2.6
+            sleep(0.38)
+            last, last_line = None, None
+            unchanged = True
+            while True:
+                pic = wait_panel(n, ref)
+                focus = scan_focus(pic)
+                line = scan_step(first, before, pic, count, focus)
+                if (
+                    line
+                    and cv2.cvtColor(
+                        title_strip(pic, line)[:, :96], cv2.COLOR_BGR2GRAY
+                    ).std()
+                    < 18
+                ):
+                    line = None
+                if line is not None and line == last_line and same_page(pic, last):
+                    if line and focus is None:
+                        log(f"角色 {n} 第 {count + 1} 项 · 已通过技能列表变化确认")
+                    return pic, line
+                # 只在原选中项和三个标题始终不变时允许补发一次向下键。
+                unchanged = unchanged and focus == previous and same_page(pic, before)
+                last, last_line = pic, line
+                if monotonic() >= end:
+                    break
+                sleep(0.12)
+            if attempt or not unchanged:
+                break
+            log(f"角色 {n} 已读 {count} 项 · 列表未移动，重试一次向下键")
+            now = wait_panel(n, ref)
+            if scan_focus(now) != previous or not same_page(now, before):
+                unchanged = False
+                pic, focus = now, scan_focus(now)
+                break
+        base = f"scan{n}_{count + 1:02}_failed"
+        save(before, base + "_before")
+        save(pic, base)
+        reason = "向下键未推进列表" if unchanged else "未能确认选中行或列表末尾"
+        log(
+            f"角色 {n} 已读 {count} 项 · {reason} · 选中行 {focus} · 截图 {source / (base + '.png')}"
+        )
+        raise RuntimeError(
+            f"第 {n} 位角色已读 {count} 项，{reason}。请回到战斗指令页后重试。"
+        )
+
+    def traverse(n, ref):
+        first = wait_panel(n, ref)
+        if scan_focus(first) not in (0, None):
+            raise RuntimeError("未从默认行动开始")
+        save(first[410:454, 92:225], f"scan{n}_default")
+        for line in (1, 2, 3):
+            read_switch(n, wait_panel(n, ref), line, f"scan{n}_{line:02}", ref)
+        j = 0
+        deadline = monotonic() + 60
+        while monotonic() < deadline:
+            pic, line = advance(n, ref, first, j)
+            if line == 0:
                 log(f"角色 {n} 自上而下共 {j} 项，回到默认行动")
                 return j
-            if not line:
-                if (
-                    j == 0
-                    and same_name(title_strip(pic, 1), title_strip(first, 1)) > 0.8
-                    and switch_icon(pic, 1, icon)[0] > 0.80
-                ):
-                    line = 1
-                else:
-                    raise RuntimeError("未识别当前行")
             j += 1
             base = f"scan{n}_{j:02}"
             save(title_strip(pic, line), base)
 
             log(f"{base} 可见行 {line}")
             if j > 3:
-                read_switch(pic, line, base, ref)
+                read_switch(n, pic, line, base, ref)
         raise RuntimeError("操作超时，列表未读完")
 
     orig = normal()
@@ -226,18 +356,16 @@ def scan(title="HeavenBurnsRed", progress=print, cancelled=lambda: False):
             avatars[n - 1] = face(before, slot, 34).copy()
             win.click(SLOTS[slot])
             sleep(0.9)
-            ref = check()
-            if not panel(ref) or not row(ref, before):
-                raise RuntimeError("技能页未确认")
+            ref = wait_panel(n, before, opening=True)
             counts[n - 1] = traverse(n, ref)
-            skill_page(ref)
+            wait_panel(n, ref)
             win.click(SLOTS[slot + 3])
             sleep(1.1)
             after = normal()
             if not (exchanged(after, orig, slot) if n < 4 else row(after, orig)):
                 raise RuntimeError("站位变化与预期不符，请检查前后排")
     log("六名角色站位已复原，正在识别技能名称")
-    return assemble(source, key, [None] * 6, avatars, counts, log)
+    return assemble(source, key, [None] * 6, avatars, counts, log, spiral=spiral)
 
 
 if __name__ == "__main__":

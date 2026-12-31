@@ -59,6 +59,25 @@ def switch_forms(row):
     return groups
 
 
+def switch_elements(row):
+    """仅为同名且能由属性唯一区分的分支保存属性与分支 ID。"""
+    labels = {"Dark": "暗", "Fire": "火", "Ice": "冰", "Thunder": "雷", "Light": "光"}
+    branches = [
+        sub for part in row.get("parts") or [] if part.get("skill_type") == "SkillSwitch"
+        for sub in part.get("strval") or [] if isinstance(sub, dict) and sub.get("id")
+    ]
+    if len(branches) != 2 or any(b.get("name") != row["name"] for b in branches):
+        return {}
+    result = {}
+    for sub in branches:
+        tags = {labels[e] for part in sub.get("parts") or []
+                for e in part.get("elements") or [] if e in labels}
+        if len(tags) != 1:
+            return {}
+        result[tags.pop()] = str(sub["id"])
+    return result if len(result) == 2 else {}
+
+
 def normalize(characters, styles, skills):
     for rows in (characters, styles, skills):
         if not isinstance(rows, list) or not rows or len({i["id"] for i in rows}) != len(rows):
@@ -85,6 +104,8 @@ def normalize(characters, styles, skills):
             raise ValueError("技能格式变化，保留旧缓存")
         if forms := switch_forms(row):
             item["switch_forms"] = forms
+            if elements := switch_elements(row):
+                item["switch_elements"] = elements
         records[str(row["id"])] = item
     if any(str(i) not in records for card in cards.values() for i in card["skills"]):
         raise ValueError("风格引用了未知技能，保留旧缓存")

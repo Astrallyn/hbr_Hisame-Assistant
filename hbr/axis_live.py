@@ -103,6 +103,12 @@ class AxisLive:
         self.images = BattleImages(self.doc["team"])
         self.order = None
         self.pre_retry = None
+        self.spiral_return = None
+
+    def check_outcome(self, screen, watch_enemy=False):
+        if self.spiral_return and self.spiral_return(screen):
+            raise EndOfBattle("result")
+        outcome(screen, watch_enemy)
 
     def wait(self, seconds=0):
         self.deadline += self.control.wait(seconds)
@@ -163,6 +169,7 @@ class AxisLive:
                 "choose": self.choose,
                 "ready": self.ready,
                 "skill": self.skill,
+                "enemy": self.default_enemy,
                 "attack": self.attack,
             }
             methods[step.kind](step)
@@ -207,8 +214,8 @@ class AxisLive:
                 previous = None
                 if retry:
                     retry(f)
-            if previous is None and monotonic() - last_check > 1.5:
-                outcome(self.detector.scan(f))
+            if previous is None and monotonic() - last_check > (0.55 if self.spiral_return else 1.5):
+                self.check_outcome(self.detector.scan(f))
                 last_check = monotonic()
             if end is not None and monotonic() >= end:
                 if timeout_error and not uncertain:
@@ -277,7 +284,7 @@ class AxisLive:
                 actual = ocr_turn(f)
             if actual is None:
                 screen = self.detector.scan(f)
-                outcome(screen)
+                self.check_outcome(screen)
                 actual = next(
                     (i for i in range(1, 100) if screen.get(f"turn_{i}")), None
                 )
@@ -334,7 +341,7 @@ class AxisLive:
             else:
                 previous = None
                 if monotonic() - last_check > 1.5:
-                    outcome(self.detector.scan(f), True)
+                    self.check_outcome(self.detector.scan(f), True)
                     last_check = monotonic()
             self.wait(0.12)
 
@@ -508,9 +515,17 @@ class AxisLive:
                 retry=retry,
             )
         now = self.capture()
+
+        def same_form(image):
+            return (
+                not any(form.get("element") for form in item["forms"])
+                or self.images.visible_name(image, step.actor, line, names) == step.name
+            )
+
         if (
             not panel(now)
             or self.images.order(now) != self.order
+            or not same_form(now)
             or similarity(ref[85:345, 15:310], now[85:345, 15:310]) < 0.82
             or similarity(title_strip(f, line), title_strip(now, line)) < 0.87
         ):
@@ -523,6 +538,7 @@ class AxisLive:
                 panel(img)
                 and self.images.order(img) == self.order
                 and usable(img, line)
+                and same_form(img)
                 and similarity(ref[85:345, 15:310], img[85:345, 15:310]) >= 0.82
                 and similarity(title_strip(f, line), title_strip(img, line)) >= 0.87
             ),
@@ -533,13 +549,47 @@ class AxisLive:
             # 选人遮罩下也可能看得见「开始行动」。提示消失且站位稳定才算完成。
             self.wait_party(closed, self.order, retry=retry)
         else:
-            self.command(expected=self.order, retry=retry)
+            current = self.command(expected=self.order, retry=retry)
+            if step.enemy:
+                self.select_enemy(step.enemy, current)
+
+    def default_enemy(self, step):
+        if self.order[:3] != step.front:
+            raise RuntimeError("指定攻击目标前队伍已变化")
+        self.open_panel(self.order.index(step.actor))
+        retry = self.click_checked((158, 438), panel)
+        self.wait(0.42)
+        self.select_enemy(step.enemy, self.command(expected=self.order, retry=retry))
+
+    def select_enemy(self, number, frame):
+        from .spiral_enemies import enemy_bars, marked
+
+        bars = enemy_bars(frame)
+        if len(bars) < 2:
+            # 等待特效消失，防止单帧遮挡让目标误切到另一只。
+            self.wait(0.16)
+            frame = self.command(expected=self.order)
+            bars = enemy_bars(frame)
+        if not bars:
+            raise RuntimeError("未核对到双体敌方血条，未点击目标")
+        if number not in bars:
+            number = next(iter(bars))
+            self.log(f"指定目标已不在场，改为攻击剩余的 {number} 号")
+        x, y = bars[number]
+        retry = self.click_checked(
+            (x, y+49), lambda f: manual_command(f) and number in enemy_bars(f)
+            and not marked(f, number)
+        )
+        self.wait(0.2)
+        self.wait_frame(lambda f: manual_command(f) and marked(f, number),
+                        timeout=6, retry=retry)
+        self.log(f"已确认攻击目标 · {number} 号")
 
     def target_closed(self, frame):
         if not manual_command(frame):
             return False
         screen = self.detector.scan(frame)
-        outcome(screen)
+        self.check_outcome(screen)
         return not ally_prompt(screen)
 
     def target(self, actor, retry=None):
@@ -552,7 +602,7 @@ class AxisLive:
             if target_page(frame):
                 return self.images.matches_slot(frame, slot, actor)
             screen = self.detector.scan(frame)
-            outcome(screen)
+            self.check_outcome(screen)
             if ally_prompt(screen):
                 return self.images.matches_slot(frame, slot, actor)
             # 旧版校准模板只在非指令、非技能页面使用，避免普通头像误命中。
@@ -662,6 +712,10 @@ class AxisLive:
         start = monotonic()
         version = self.version
         departed = False
+        returned_since = None
+        return_frames = 0
+        sent_at = None
+        reported_return = False
         # 前台模式事先将光标定位至入口。出现亮色后不再执行常规点击的移动等待。
         prepared = (
             self.window.prepare_click(ENTRY)
@@ -680,22 +734,47 @@ class AxisLive:
                     self.log("已进入 OD 选择菜单")
                     return
                 if pending is not None and pending.done():
-                    outcome(pending.result(), True)
+                    self.check_outcome(pending.result(), True)
                     pending = None
                 now = monotonic()
                 if command_page(f):
                     if departed:
-                        raise RuntimeError(
-                            f"已返回指令页，未确认后置 OD{level}，预约尝试 {tracker.attempts} 次。"
-                            "请检查本回合是否攒够 OD。"
-                        )
-                    if now - start >= 6.0:
+                        # 行动切换时按钮可能短暂重现。此时只核对预约暗标和选档菜单。
+                        if sent_at is not None:
+                            tracker.update(f, now, level, allow_click=False)
+                            if tracker.queued:
+                                self.log(f"已确认后置 OD{level} 预约，等待选档菜单")
+                                return
+                        if returned_since is None:
+                            returned_since = now
+                        return_frames += 1
+                        if not reported_return:
+                            self.log(f"后置 OD{level} · 提交后 {now - start:.3f} 秒再次看到指令按钮，继续核对")
+                            reported_return = True
+                        if (
+                            return_frames >= 3
+                            and now - returned_since >= 0.65
+                            and now - start >= 1.5
+                            and (sent_at is None or now - sent_at >= 1.2)
+                            and not tracker.dark_frames
+                            and manual_command(f)
+                            and self.images.order(f) is not None
+                        ):
+                            raise RuntimeError(
+                                f"指令页持续显示 {now - returned_since:.1f} 秒，未确认后置 OD{level} "
+                                f"预约或选档菜单，已点击 {tracker.attempts} 次，未重复提交行动"
+                            )
+                    elif now - start >= 6.0:
                         raise self.action_timeout()
                     # 仍在起始页时不点 OD。给客户端留出处理按键的时间。
                     self.wait(0.01)
                 else:
                     departed = True
-                    if tracker.update(f, now, level):
+                    returned_since = None
+                    return_frames = 0
+                    # 以实际发送完成时间为准，给画面留出反馈时间，避免连续点击取消预约。
+                    can_send = sent_at is None or now - sent_at >= 0.20
+                    if tracker.update(f, now, level, allow_click=can_send):
                         if prepared is None:
                             if not self.click(ENTRY, od_clicks):
                                 tracker.attempts -= 1
@@ -706,6 +785,7 @@ class AxisLive:
                             if self.control.version != version:
                                 raise RuntimeError("预约已暂停")
                             self.window.click_prepared(ENTRY, prepared)
+                        sent_at = monotonic()
                         if tracker.attempts == 1:
                             self.log(
                                 f"后置 OD{level} · 行动提交后 {now - start:.3f} 秒首次尝试预约"

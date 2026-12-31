@@ -63,10 +63,12 @@ def check_battle(driver):
         raise RuntimeError("检测时发生暂停，请重新测试战斗轴。")
 
 
-def run_trial(cfg, skills, control, log, *, window=None, detector=None):
+def run_trial(cfg, skills, control, log, *, window=None, detector=None, spiral_return=None):
     steps = executable(cfg.axis_doc, skills)
     control.wait()
     driver = Live(cfg, skills, control, log, window, detector)
+    if spiral_return:
+        driver.axis_driver.spiral_return = spiral_return
     check_battle(driver)
     submitted = 0
     for step in steps:

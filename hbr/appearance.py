@@ -168,7 +168,7 @@ class Appearance:
         return PALETTES.get(self.mode, PALETTES["白色"]).get(token, token)
 
     def apply(self):
-        self.caption.set(f"背景 · {self.mode} ▾")
+        self.caption.set(f"{self.mode} ▾")
         self.sheet = None
         if self.pending is not None:
             self.root.after_cancel(self.pending)
@@ -204,11 +204,13 @@ class Appearance:
         self.apply()
 
     def menu(self, anchor):
+        parent = anchor.winfo_toplevel()
+
         def select(mode, *, upload=False, opacity=None):
             path = None
             if upload:
                 path = filedialog.askopenfilename(
-                    parent=self.root,
+                    parent=parent,
                     title="选择本地背景图",
                     filetypes=[
                         ("图片", "*.png *.jpg *.jpeg *.webp *.bmp"),
@@ -225,7 +227,7 @@ class Appearance:
                 SyntaxError,
                 Image.DecompressionBombError,
             ) as exc:
-                messagebox.showwarning("无法设置背景", str(exc), parent=self.root)
+                messagebox.showwarning("无法设置背景", str(exc), parent=parent)
 
         if self.popup is not None:
             self.popup.destroy()
