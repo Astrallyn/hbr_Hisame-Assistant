@@ -124,6 +124,10 @@ def assemble(source, key, characters, avatars, counts, progress=lambda msg: None
             default=default,
             skills=[],
         )
+        preview = Path(source) / f"scan{i}_change.png"
+        if preview.exists():
+            member["change"] = True
+            save(read_image(preview), "change")
         if default != "通常攻击":
             member["default_id"] = resolve(db, character, [default])[0]
         for j in range(1, count + 1):

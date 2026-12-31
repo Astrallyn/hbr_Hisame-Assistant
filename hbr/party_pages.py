@@ -20,6 +20,7 @@ from .party_read import (
     similarity,
 )
 from .party_data import assemble, TEAMS
+from .axis_special import change_preview, change_visible, ghost_point
 from .skill_elements import badge_strip, element
 from .window import pressed
 from time import monotonic
@@ -91,7 +92,16 @@ def ring_score(frame, x, y, right=False):
     return float(cv2.matchTemplate(area, ring, cv2.TM_CCOEFF_NORMED).max())
 
 
+FORM_FOCUS = -1
+
+
 def scan_focus(frame):
+    # 形态按钮选中时底栏隐藏「选择技能」，取消右移。只识别焦点，
+    # 不点击形态按钮，也不把它当作第一项技能。
+    header, cancel, x = panel_scores(frame)
+    if header > 0.72 and cancel > 0.8 and min(abs(x - (base + 122)) for base in (491, 685)) <= 12:
+        if change_visible(frame) or ghost_point(frame) is not None:
+            return FORM_FOCUS
     # 普攻和技能均有弧形光圈。光圈可能被技能切换图标遮住。
     default = max(ring_score(frame, 58, 432), ring_score(frame, 257, 432, True))
     scores = [
@@ -133,7 +143,9 @@ def default_restored(first, before, frame):
 
 
 def scan_step(first, before, frame, count, focus):
-    """返回已确认的可见行，0 表示回到默认行动，None 表示继续观测。"""
+    """返回可见行或 FORM_FOCUS，0 表示默认行动，None 表示继续观测。"""
+    if focus == FORM_FOCUS:
+        return FORM_FOCUS if not count and same_page(first, frame) else None
     if count >= 3 and all(title_matches(frame, k, before, k + 1) for k in (1, 2)):
         # 右侧光圈被遮挡时，用连续两项上移和底部新标题确认前进一项。
         if not title_matches(frame, 3, before, 3) and focus in (3, None):
@@ -268,9 +280,11 @@ def scan(
             raise RuntimeError(f"{base} 技能属性未确认复原")
         log(f"{base} 双形态已采集并复原，名称相似度 {diff:.2f}")
 
-    def advance(n, ref, first, count):
+    def advance(n, ref, first, count, *, after_form=False):
         before = wait_panel(n, ref)
-        previous = min(count, 3)
+        previous = FORM_FOCUS if after_form else min(count, 3)
+        if after_form and (scan_focus(before) != FORM_FOCUS or not same_page(first, before)):
+            raise RuntimeError(f"第 {n} 位形态按钮焦点已变化，未继续翻页")
         for attempt in range(2):
             arrow(False)
             try:
@@ -285,8 +299,10 @@ def scan(
                 pic = wait_panel(n, ref)
                 focus = scan_focus(pic)
                 line = scan_step(first, before, pic, count, focus)
+                if after_form and line == FORM_FOCUS:
+                    line = None
                 if (
-                    line
+                    line in (1, 2, 3)
                     and cv2.cvtColor(
                         title_strip(pic, line)[:, :96], cv2.COLOR_BGR2GRAY
                     ).std()
@@ -333,6 +349,9 @@ def scan(
         deadline = monotonic() + 60
         while monotonic() < deadline:
             pic, line = advance(n, ref, first, j)
+            if line == FORM_FOCUS:
+                log(f"第 {n} 位 · 方向键选中形态按钮，跳过该按钮继续读取技能")
+                pic, line = advance(n, ref, first, j, after_form=True)
             if line == 0:
                 log(f"角色 {n} 自上而下共 {j} 项，回到默认行动")
                 return j
@@ -357,6 +376,9 @@ def scan(
             win.click(SLOTS[slot])
             sleep(0.9)
             ref = wait_panel(n, before, opening=True)
+            if change_visible(ref):
+                save(change_preview(ref), f"scan{n}_change")
+                log(f"第 {n} 位 · 发现 CHANGE，已记录形态预览")
             counts[n - 1] = traverse(n, ref)
             wait_panel(n, ref)
             win.click(SLOTS[slot + 3])

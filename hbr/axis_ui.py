@@ -11,6 +11,7 @@ from PIL import Image, ImageTk, ImageDraw
 from . import axis_store as store
 from .appearance import Button, Canvas, Checkbutton, Listbox
 from . import party_data
+from .axis_special import KAREN_FORMS, can_change, changes_portrait, form_label
 from .settings import INPUT_MODES, RESTORE, SPIRAL, SPIRAL_BATTLES
 from .task_combat import checked_axis
 from .catalog import read_json, write_json
@@ -513,6 +514,49 @@ class AxisEditor:
             if k == 1 and row.get("od_auto"):
                 box.state(["disabled"])
 
+        line = frame(area, CARD)
+        line.pack(fill="x", pady=(px(2), 0))
+        label(line, "Alt 次数", 9, TEAL, True).pack(side="left")
+        side = tk.StringVar(line, value=str(int(row.get("side_skill", 0))))
+
+        def choose_side(*_):
+            value = side.get()
+            if not value or (
+                value.isdecimal() and len(value) <= 2 and int(value) <= store.MAX_SIDE_USES
+            ):
+                row["side_skill"] = int(value or 0)
+                self.changed()
+            else:
+                side.set(str(int(row.get("side_skill", 0))))
+
+        trace = side.trace_add("write", choose_side)
+        count = ttk.Spinbox(
+            line, from_=0, to=store.MAX_SIDE_USES, textvariable=side,
+            width=3, justify="center", font=font(9, True),
+        )
+        count.pack(side="right", fill="x", expand=True)
+        count.bind("<Destroy>", lambda _: side.trace_remove("write", trace))
+        count.bind("<FocusOut>", lambda _: side.set("0") if not side.get() else None)
+        count.bind("<MouseWheel>", lambda _: "break")
+
+    def change_field(self, cell, row, actor):
+        active = tk.BooleanVar(cell, value=actor in row.get("changes", []))
+
+        def toggle():
+            changes = row.setdefault("changes", [])
+            if active.get():
+                changes.append(actor)
+            else:
+                changes.remove(actor)
+            self.changed()
+            self.render()
+
+        Checkbutton(
+            cell, text=form_label(store.member(self.doc, actor)), variable=active, command=toggle,
+            font=font(9, True), fg=TEAL, bg=cell.cget("bg"), activebackground=CARD,
+            selectcolor=CARD, cursor="hand2",
+        ).pack()
+
     def show_people(self, i, pos, w):
         event = tk.Event()
         event.x_root = w.winfo_rootx()
@@ -557,6 +601,8 @@ class AxisEditor:
                 for j, f in enumerate(v["forms"]):
                     sid, name = v["skill"], f["name"]
                     title = (f"{v['index']:02}   " if not j else "    ⇄  ") + name
+                    if changes_portrait(person) and name in KAREN_FORMS:
+                        title += f"  · 自动切至{KAREN_FORMS[name]}"
                     p.add_command(
                         label=title,
                         command=lambda s=sid, t=name: self.pick(row, actor, s, t),
@@ -700,6 +746,8 @@ class AxisEditor:
                     True,
                 )
                 bottom.pack(fill="x")
+                if can_change(person):
+                    self.change_field(cell, row, actor)
                 self.target_field(cell, row, move, actor)
                 for w in (cell, top, bottom):
                     w.config(cursor="hand2")
@@ -714,7 +762,7 @@ class AxisEditor:
                     child.bind("<MouseWheel>", wheel)
         try:
             store.executable(self.doc, self.db)
-            self.hint.config(text="数字为操作顺序。点击前排头像可交换站位。", fg=MUTED)
+            self.hint.config(text="换位后先切形态，再用右侧 Alt 技能（0 次跳过），最后按顺序选技能。", fg=MUTED)
         except ValueError as e:
             self.hint.config(
                 text=str(e),

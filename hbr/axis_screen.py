@@ -10,6 +10,7 @@ from .party_read import face, template
 from .party_pages import switch_icon, title_strip
 from .skill_elements import badge_strip, element
 from .vision import canonical
+from .axis_special import changes_portrait
 
 
 def match(image, patch):
@@ -39,7 +40,10 @@ class BattleImages:
             im = read_image(path)
             if im.shape[:2] != (68, 68):
                 raise ValueError("缺少战斗头像，请重新读取队伍")
-            self.portraits.append((im, cv2.resize(im, (54, 54))))
+            self.portraits.append([(im, cv2.resize(im, (54, 54)))])
+            preview = self.root / f"{who}_change.png"
+            if changes_portrait(m) and preview.is_file():
+                self.add_change_portrait(who, read_image(preview))
             for item in m["skills"]:
                 for form in item["forms"]:
                     name = form["image"]
@@ -52,14 +56,22 @@ class BattleImages:
     def order(self, frame):
         return self.identify(frame)[0]
 
+    def add_change_portrait(self, actor, preview):
+        # 预览来自同一角色的 CHANGE 按钮，不能作为第七人参与第二名比较。
+        if preview.shape != (96, 96, 3):
+            raise ValueError("形态预览尺寸不符，请重新读取队伍")
+        variants = self.portraits[actor - 1]
+        if not any(match(front, preview[30:66, 30:66]) >= 0.88 for front, _ in variants):
+            variants.append((preview, cv2.resize(preview, (76, 76))))
+
     def portrait(self, frame, slot):
         patch = face(frame, slot)
         # 常量图块在归一化相关匹配中可能对每个候选都返回 1.0。
         if patch.std(axis=(0, 1)).max() < 2:
             return None, f"第 {slot + 1} 位头像区域无纹理，得分不可用"
         scores = sorted(
-            (match(pair[int(slot >= 3)], patch), i)
-            for i, pair in enumerate(self.portraits, 1)
+            (max(match(pair[int(slot >= 3)], patch) for pair in variants), i)
+            for i, variants in enumerate(self.portraits, 1)
         )
         best, n = scores[-1]
         second, other = scores[-2]

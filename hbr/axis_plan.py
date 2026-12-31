@@ -2,6 +2,7 @@
 
 from collections import deque
 from dataclasses import dataclass
+from .axis_special import form_label
 from .axis_store import AFTER, BEFORE, EXTRA, member, turn_options
 
 
@@ -84,6 +85,15 @@ def compile_steps(doc):
                 front=front,
             )
         )
+        # 先确认换位，再执行不占用行动的操作。它们不参与回合或 OD 计数。
+        for actor in front:
+            if actor in row.get("changes", []):
+                person = member(doc, actor)
+                steps.append(AxisStep("change", f"{prefix} · {person['character']} · {form_label(person)}",
+                                      front=front, actor=actor))
+        uses = int(row.get("side_skill", 0))
+        for i_use in range(1, uses + 1):
+            steps.append(AxisStep("side", f"{prefix} · 右侧技能 Alt {i_use}/{uses}", front=front))
         enemies = row.get("enemies", {})
         for move in row["moves"]:
             actor, target = move["actor"], move["target"]

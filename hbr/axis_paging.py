@@ -1,6 +1,6 @@
 """战斗轴的技能页定位。用已读取的技能标题核对当前三行。"""
 
-from .party_pages import selected_line, title_strip
+from .party_pages import scan_focus, title_strip
 from .party_read import similarity
 
 
@@ -51,8 +51,9 @@ def locate(images, frame, person, item):
 
 def moved(before, after):
     # 前三次按键可能只移动高亮，之后高亮可能一直停在第三行。
-    current, previous = selected_line(after), selected_line(before)
-    if current and current != previous:
+    # 优先匹配选中光圈的形状，避免亮色背景使第一行的亮像素始终最多。
+    current = scan_focus(after)
+    if current and current != scan_focus(before):
         return True
     return any(
         similarity(title_strip(before, line), title_strip(after, line)) < 0.94

@@ -7,10 +7,14 @@ import cv2
 from .axis_plan import swaps
 from .axis_capture import frames
 from .foreground import ForegroundWindow
-from .axis_screen import BattleImages, Reservation, bar_light, usable
-from .party_read import SLOTS, panel, command_page, target_page, template, similarity
-from .party_pages import arrow, switch_icon, title_strip
+from .axis_screen import BattleImages, Reservation, bar_light, match, usable
+from .party_read import SLOTS, face, panel, command_page, target_page, template, similarity
+from .party_pages import arrow, scan_focus, switch_icon, title_strip
 from .axis_paging import locate, moved
+from .axis_special import (
+    SIDE_POINT, KAREN_FORMS, change_preview, change_visible,
+    changes_portrait, form_label, form_point, side_button,
+)
 from .overdrive import ENTRY, read_menu, selection_point, badge
 from .vision import recognize, recognize_line, canonical
 from .window import foreground
@@ -18,10 +22,12 @@ from .flow import END
 from .skirmish_cycle import check_return
 from .feedback import ClickAttempts, Loading, Recover, MAX_ATTEMPTS
 from .catalog import ROOT
+from .cn_layout import turn_from_crop
 
 # 选档后旧指令页可能短暂重现。等待进场动画，再逐帧校验站位。
 OD_ENTRY_DELAY = 1.2
 PARTY_CHECK_LIMIT = 48
+FIRST_TURN_TIMEOUT = 6.0
 
 
 def manual_command(frame):
@@ -65,6 +71,15 @@ def ocr_turn(frame):
             second, confidence = recognize_line(wider)
             if second == digits and min(score, confidence) >= 0.90:
                 return int(digits)
+            # 白色武器和数字重叠时，单字置信度偏低。两种整行取景都要
+            # 与首读及单字一致，较宽的一次还需覆盖可能存在的第二位数字。
+            if not (second.isdecimal() and second != digits):
+                for region in (frame[447:476, 93:190], frame[446:477, 90:178]):
+                    value, certainty = recognize_line(cv2.resize(region, None, fx=3, fy=3))
+                    if value != text or certainty < 0.95:
+                        break
+                else:
+                    return int(digits)
     crop = cv2.resize(frame[446:477, 90:178], None, fx=3, fy=3)
     words = "".join(
         w
@@ -73,6 +88,69 @@ def ocr_turn(frame):
     )
     found = re.fullmatch(r"turn([1-9]\d?)", canonical(words))
     return int(found[1]) if found else None
+
+
+def save_turn_failure(frame, log, *, spiral=False):
+    path = ROOT / "diagnostics" / ("last_spiral_turn.png" if spiral else "last_axis_turn.png")
+    try:
+        path.parent.mkdir(exist_ok=True)
+        # 仅保存战斗 AUTO 和回合数字附近的画面。
+        regions = cv2.vconcat([frame[0:90, 130:370], frame[415:505, 20:260]])
+        ok, data = cv2.imencode(".png", regions)
+        if not ok:
+            raise ValueError("无法编码回合截图")
+        path.write_bytes(data.tobytes())
+        log(f"回合诊断图 · {path}")
+    except (OSError, ValueError, cv2.error) as exc:
+        log(f"未能保存回合诊断图 · {exc}")
+
+
+class FirstTurnCheck:
+    """螺旋接管和战斗轴首行共用。每次只读取一帧，不发送操作。"""
+
+    def __init__(self):
+        self.previous = None
+        self.version = None
+        self.readings = []
+
+    def confirm(self, frame, control, version, log):
+        if self.version != version:
+            self.version = version
+            self.previous = None
+            self.readings.clear()
+            self.started = control.elapsed()
+        turn = ocr_turn(frame)
+        if turn is None:
+            # TURN 被立绘遮住时，用两种取景及识别方式交叉核对数字。
+            number = turn_from_crop(frame, recognize)
+            if number is not None:
+                digits, score = recognize_line(
+                    cv2.resize(frame[446:476, 148:181], None, fx=3, fy=3)
+                )
+                if digits == str(number) and score >= 0.95:
+                    turn = number
+        control.wait()
+        if version != control.version:
+            self.previous = None
+            return False
+        self.readings.append(f"T{turn}" if turn else "未读清")
+        if turn is not None and turn == self.previous:
+            if turn == 1:
+                if len(self.readings) > 2:
+                    log(f"已连续确认 T1 · 共核对 {len(self.readings)} 帧")
+                return True
+            reason = f"连续两帧确认当前为 T{turn}，无法从 T1 开始"
+        elif control.elapsed() - self.started >= FIRST_TURN_TIMEOUT:
+            reason = "首回合识别超时，未能连续确认回合数"
+        else:
+            if turn != 1 and self.previous in (None, 1) and len(self.readings) <= 2:
+                log(f"首回合核对 · {self.readings[-1]}，等待画面稳定")
+            self.previous = turn
+            return False
+
+        log(f"{reason} · 最近识别结果 {' / '.join(self.readings[-6:])}")
+        save_turn_failure(frame, log, spiral=True)
+        raise RuntimeError(f"{reason}，停止执行战斗轴")
 
 
 def outcome(screen, watch_enemy=False):
@@ -168,6 +246,8 @@ class AxisLive:
                 "pre": self.pre,
                 "choose": self.choose,
                 "ready": self.ready,
+                "change": self.change_form,
+                "side": self.side_skill,
                 "skill": self.skill,
                 "enemy": self.default_enemy,
                 "attack": self.attack,
@@ -271,7 +351,14 @@ class AxisLive:
             self.log(f"未能保存头像诊断图 · {exc}")
 
     def command(self, turn=0, expected=None, retry=None):
-        if turn:
+        if turn == 1 and self.spiral_return:
+            check = FirstTurnCheck()
+            f = self.wait_frame(manual_command, retry=retry)
+            retry = None
+            while not check.confirm(f, self.control, self.version, self.log):
+                self.wait(0.12)
+                f = self.wait_frame(manual_command)
+        elif turn:
             f = self.wait_frame(command_page, retry=retry)
             retry = None
             actual = ocr_turn(f)
@@ -289,6 +376,7 @@ class AxisLive:
                     (i for i in range(1, 100) if screen.get(f"turn_{i}")), None
                 )
             if actual != turn:
+                save_turn_failure(f, self.log)
                 raise RuntimeError(
                     f"应为 T{turn}，当前回合 {actual or '未确认'}，停止推进"
                 )
@@ -377,6 +465,84 @@ class AxisLive:
         if self.order[:3] != step.front:
             raise RuntimeError("前排未就位")
 
+    def special_click(self, locate_button):
+        # 仅在按下消息尚未发送时重试，防止切回或多消耗次数。
+        clicks = ClickAttempts()
+        while True:
+            frame = self.capture()
+            point = locate_button(frame)
+            if point is None or self.images.order(frame) != self.order:
+                raise RuntimeError(f"{self.step.label} · 按钮或队伍已变化，未点击")
+            if self.click(point, clicks):
+                return frame
+            self.wait(0.18)
+
+    def change_form(self, step):
+        if self.order[:3] != step.front or step.actor not in step.front:
+            raise RuntimeError("切换形态前队伍已变化")
+        slot = self.order.index(step.actor)
+        person = self.doc["team"]["members"][step.actor - 1]
+        self.open_panel(slot)
+
+        def button(f):
+            return form_point(f, person) if panel(f) else None
+
+        self.wait_frame(
+            button, timeout=5,
+            timeout_error=lambda: RuntimeError(f"{step.label} · 未识别到可用按钮，未点击"),
+        )
+        before = self.special_click(button)
+        different = changes_portrait(person)
+        if different:
+            self.images.add_change_portrait(step.actor, change_preview(before))
+        self.wait(0.50)
+
+        def changed(f):
+            # 手冢头像保持不变。可怜还要确认原头像已被另一形态替换。
+            return manual_command(f) and (
+                not different or match(face(before, slot, 34), face(f, slot)) < 0.76
+            )
+
+        self.wait_party(changed, self.order, timeout=8)
+        self.log(f"{self.images.names[step.actor]} · {form_label(person)}后已核对队伍")
+
+    def side_skill(self, step):
+        if self.order[:3] != step.front:
+            raise RuntimeError("右侧技能使用前队伍已变化")
+        self.command(expected=self.order)
+        count = None
+
+        def ready(f):
+            # Alt 发动时图标仍亮，快捷键文字暂时隐藏；暗屏期间不能判定
+            # 按钮已消失。先确认「开始行动」恢复正常亮度。
+            return cv2.mean(f[550:626, 1120:1215])[2] > 150 and manual_command(f)
+
+        def button(f):
+            nonlocal count
+            if ready(f):
+                present, count = side_button(f)
+                if present and count != 0:
+                    return SIDE_POINT
+            return None
+
+        self.wait_frame(
+            button, timeout=5,
+            timeout_error=lambda: RuntimeError(f"{step.label} · 未识别到可用的 Alt 按钮"),
+        )
+        self.special_click(button)
+        self.wait(0.55)
+
+        def used(f):
+            if not ready(f):
+                return False
+            present, remaining = side_button(f)
+            return not present or (
+                count is not None and remaining is not None and remaining < count
+            )
+
+        self.wait_party(used, self.order, timeout=8)
+        self.log("已确认右侧技能按钮消失或次数减少")
+
     def down(self):
         self.wait()
         if self.control.version != self.version:
@@ -427,7 +593,25 @@ class AxisLive:
         self.log("已确认游戏前台和队伍，继续核对技能列表")
         return fresh
 
+    def save_paging_failure(self, before, after, index):
+        # 上下分别为本次翻页尝试前后，仅保留技能列表。
+        path = ROOT / "diagnostics" / "last_skill_paging.png"
+        try:
+            path.parent.mkdir(exist_ok=True)
+            pair = cv2.vconcat([f[130:510, 350:1260] for f in (before, after)])
+            ok, data = cv2.imencode(".png", pair)
+            if not ok:
+                raise ValueError("无法编码技能列表截图")
+            path.write_bytes(data.tobytes())
+            self.log(
+                f"第 {index} 项翻页失败 · 选中行 {scan_focus(before)} → "
+                f"{scan_focus(after)} · 翻页前后截图 {path}"
+            )
+        except (OSError, ValueError, cv2.error) as exc:
+            self.log(f"未能保存翻页诊断图 · {exc}")
+
     def scroll_skill(self, previous, index):
+        initial = previous
         for attempt in range(1, MAX_ATTEMPTS + 1):
             background = self.cfg.restore_cursor and foreground() != self.window.hwnd
             frame = self.down()
@@ -453,6 +637,7 @@ class AxisLive:
                     f"第 {index} 项技能尚未定位，重试翻页 {attempt + 1}/{MAX_ATTEMPTS}"
                 )
             previous = frame
+        self.save_paging_failure(initial, frame, index)
         if not self.cfg.use_mouse and not self.cfg.restore_cursor:
             raise RuntimeError(
                 "窗口按键消息未能翻页，请改用「后台点击复位」或「前台鼠标」"
@@ -465,6 +650,10 @@ class AxisLive:
         person = self.doc["team"]["members"][step.actor - 1]
         item = next(v for v in person["skills"] if v["skill"] == step.skill)
         ref = self.open_panel(self.order.index(step.actor))
+        # 两个专属技能由游戏自动切形态。旧队伍没有预览时也能在选技能前补录。
+        if changes_portrait(person) and step.name in KAREN_FORMS and change_visible(ref):
+            self.images.add_change_portrait(step.actor, change_preview(ref))
+            self.log(f"「{step.name}」由游戏自动切至{KAREN_FORMS[step.name]}形态")
         index = item["index"]
         f = ref
         for count in range(len(person["skills"]) + 2):

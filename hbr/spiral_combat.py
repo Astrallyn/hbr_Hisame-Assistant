@@ -1,7 +1,11 @@
 """螺旋换层及战斗接管。战斗 AUTO 与跑图 AUTO 分开识别。"""
 
 import re
+from datetime import datetime
 
+import cv2
+
+from .catalog import ROOT
 from .feedback import ClickAttempts
 from .settings import SPIRAL_BATTLES
 from .spiral_order import Rotation
@@ -9,6 +13,27 @@ from .spiral_active import ActiveCards
 from .spiral_field_screen import SUPPLY_TITLES
 from .spiral_enemies import is_dual, is_gold
 from .vision import recognize_line
+
+
+AUTO_RETRY_DELAYS = (0.85, 1.25, 1.6)
+AUTO_FINAL_WAIT = 2.0
+AUTO_SAMPLE_GAP = 0.08
+
+
+def save_auto_error(frame, log):
+    # 仅保存战斗 AUTO 按钮与开始行动区域，不记录队伍和桌面。
+    path = ROOT / "diagnostics" / f"spiral_auto_{datetime.now():%Y%m%d_%H%M%S_%f}.png"
+    try:
+        path.parent.mkdir(exist_ok=True)
+        buttons = cv2.vconcat([frame[0:96, 130:350], frame[544:640, 1060:1280]])
+        ok, data = cv2.imencode(".png", buttons)
+        if not ok:
+            raise ValueError("无法编码截图")
+        path.write_bytes(data.tobytes())
+    except (OSError, ValueError, cv2.error) as exc:
+        log(f"战斗 AUTO 诊断图保存失败 · {exc}")
+    else:
+        log(f"战斗 AUTO 诊断图 · {path}")
 
 
 def floor_transition(frame):
@@ -72,8 +97,57 @@ class Combat:
         self.override = None
         self.chosen = False
         self.axis_ran = False
+        self.first_turn = None
+        self.confirmed_auto = None
+        self.reset_auto()
+
+    def reset_auto(self):
         self.clicks = ClickAttempts()
         self.retry_at = 0
+        self.auto_target = None
+        self.auto_sample = None
+
+    def request_auto(self, target, label):
+        driver = self.driver
+        if not self.clicks.send(driver.window, (251, 42), driver.log):
+            return
+        self.auto_target = target
+        self.auto_sample = None
+        n = self.clicks.sent
+        delay = AUTO_RETRY_DELAYS[min(n, len(AUTO_RETRY_DELAYS)) - 1]
+        self.retry_at = driver.control.elapsed() + (
+            AUTO_FINAL_WAIT if self.clicks.exhausted else delay
+        )
+        driver.log(
+            f"{label} · 请求{'开启' if target else '关闭'}战斗 AUTO · 第 {n} 次"
+        )
+
+    def stable_auto(self, version, now, active):
+        sample = self.auto_sample
+        if sample is None or sample[:2] != (version, active):
+            self.auto_sample = (version, active, now)
+            return False
+        return now - sample[2] >= AUTO_SAMPLE_GAP
+
+    def waiting_for_auto(self, frame, version, now, active, label):
+        # AUTO 是开关。立即检查成功，但只有冷却结束后仍连续读到原状态才补点。
+        if active != self.auto_target and now < self.retry_at:
+            self.auto_sample = None
+            return True
+        if not self.stable_auto(version, now, active):
+            return True
+        if active == self.auto_target:
+            self.driver.log(f"{label} · 已确认战斗 AUTO {'ON' if active else 'OFF'}")
+            self.reset_auto()
+            return False
+        if self.clicks.exhausted:
+            save_auto_error(frame, self.driver.log)
+            raise RuntimeError(
+                f"{label} · 未能切换战斗 AUTO · 已点击 {self.clicks.sent} 次，"
+                f"仍识别为 {'ON' if active else 'OFF'}"
+            )
+        self.request_auto(self.auto_target, label)
+        return True
 
     def transition(self, target, now):
         self.fast_until = now + 4
@@ -103,7 +177,10 @@ class Combat:
         if not self.armed:
             return False
         active = battle_auto(frame)
+        if active is not False:
+            self.first_turn = None
         if active is None:
+            self.auto_sample = None
             # BOSS 前只要仍在自动跑图，就不让全屏文字检测占用进战时机。
             if self.route_verified and (
                 self.supply_seen or battle_kind(self.floor) == "boss"
@@ -120,14 +197,21 @@ class Combat:
         self.route_visible = False
         control.wait()
         if version != control.version:
+            self.auto_sample = None
             return True
         kind = "boss" if self.supply_seen else battle_kind(self.floor)
         if self.started is None:
             self.check_battle(kind == "boss")
             self.started = now
         if now - self.started > driver.cfg.battle_timeout:
+            if self.auto_target is not None:
+                save_auto_error(frame, driver.log)
             raise RuntimeError("等待螺旋战斗结束超时")
         label = SPIRAL_BATTLES[kind]
+        if self.auto_target is not None and self.waiting_for_auto(
+            frame, version, now, active, label
+        ):
+            return True
         if not self.chosen:
             from .party_read import command_page
 
@@ -159,35 +243,35 @@ class Combat:
             and driver.cfg.spiral_default(kind).strategy == "AUTO"
         )
         if active != want_auto:
-            if now < self.retry_at:
+            # 进战首次接管立即点击。同一场已达标后，单帧识别跳变不反向切换。
+            if self.confirmed_auto == want_auto and not self.stable_auto(
+                version, now, active
+            ):
                 return True
-            if self.clicks.exhausted:
-                raise RuntimeError(f"{label} · 未能切换战斗 AUTO")
-            if self.clicks.send(driver.window, (251, 42), driver.log):
-                driver.log(f"{label} · 请求{'开启' if want_auto else '关闭'}战斗 AUTO")
-                self.retry_at = control.elapsed() + 0.18
+            self.request_auto(want_auto, label)
             return True
-        if self.clicks.sent:
-            driver.log(f"{label} · 已确认战斗 AUTO {'ON' if active else 'OFF'}")
-            self.clicks = ClickAttempts()
+        self.confirmed_auto = active
+        self.auto_sample = None
         if not want_auto and not self.axis_ran:
-            from .party_read import command_page
+            from .axis_live import FirstTurnCheck, manual_command
 
-            if command_page(frame):
-                self.run_axis(kind, frame)
-                self.axis_ran = self.started is not None
+            if not manual_command(frame):
+                self.first_turn = None
+            else:
+                if self.first_turn is None:
+                    self.first_turn = FirstTurnCheck()
+                if self.first_turn.confirm(frame, control, version, driver.log):
+                    self.run_axis(kind, frame)
+                    self.axis_ran = self.started is not None
         # 已进入战斗后降低轮询频率，换层时仍保留快速检测。
         control.wait(0.12)
         return True
 
     def run_axis(self, kind, frame):
-        from .axis_live import ocr_turn
         from .axis_trial import run_trial
         from .task_combat import checked_axis
 
         driver = self.driver
-        if ocr_turn(frame) != 1:
-            raise RuntimeError("未确认 T1，可能已自动行动，停止执行战斗轴")
         cfg = driver.cfg.for_spiral_battle(kind, self.override)
         cfg.axis_doc = checked_axis(cfg.axis_doc, self.skills, spiral=True)
         driver.log(f"{SPIRAL_BATTLES[kind]} · 执行「{cfg.axis_doc['name']}」")

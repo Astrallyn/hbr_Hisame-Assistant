@@ -23,11 +23,12 @@ def panel_scores(frame):
         frame[34:78, 240:455], template("top"), cv2.TM_CCOEFF_NORMED
     )
     _, header, _, (_, dy) = cv2.minMaxLoc(top)
-    # 底栏在基础布局中从 x=685 开始，多目标布局中从 x=491 开始。
+    # 取消在基础布局中从 x=685 开始，多目标时左移到 491，
+    # 方向键选中顶部形态按钮时又会右移到 807。
     # 根据顶部按钮的实际纵向偏移，在同一条快捷键栏内定位「取消」。
     y = 688 + dy - 4
     bottom = cv2.matchTemplate(
-        frame[y - 3 : y + 23, 420:780], template("bottom"), cv2.TM_CCOEFF_NORMED
+        frame[y - 3 : y + 23, 420:920], template("bottom"), cv2.TM_CCOEFF_NORMED
     )
     _, cancel, _, (dx, _) = cv2.minMaxLoc(bottom)
     return header, cancel, 420 + dx

@@ -6,8 +6,10 @@ from copy import deepcopy
 from .catalog import ROOT, read_json, write_json
 from .settings import Action, validate_axis
 from .skill_elements import display_names
+from .axis_special import can_change
 
 LIBRARY = ROOT / "axes"
+MAX_SIDE_USES = 99
 
 
 def library(kind=None):
@@ -197,8 +199,12 @@ def change_actor(doc, index, pos, n):
             continue
         if n and n in slots:
             break
-        if i != index and (not n or any(m["actor"] == prev for m in row["moves"])):
+        if i != index and (
+            not n or prev in row.get("changes", []) or any(m["actor"] == prev for m in row["moves"])
+        ):
             break
+        if prev in row.get("changes", []):
+            row["changes"].remove(prev)
         set_move(row, prev)
         slots[pos] = n
 
@@ -254,6 +260,20 @@ def validate(doc, db, *, allow_pending_target=False):
         ):
             raise ValueError(f"第 {turn} 行前排位置有误")
         defaults = row.get("defaults", [])
+        changes = row.get("changes", [])
+        if (
+            not isinstance(changes, list)
+            or any(
+                type(n) is not int or n not in selected or not can_change(member(doc, n))
+                for n in changes
+            )
+            or len(set(changes)) != len(changes)
+        ):
+            raise ValueError(f"第 {turn} 行切换形态的角色无效或重复")
+        # 早期轴使用勾选框，False/True 分别沿用 0/1 次。
+        uses = row.get("side_skill", 0)
+        if type(uses) not in (int, bool) or not 0 <= uses <= MAX_SIDE_USES:
+            raise ValueError(f"第 {turn} 行右侧 Alt 技能次数应为 0 至 {MAX_SIDE_USES} 的整数")
         targets = row.get("enemies", {})
         if not isinstance(targets, dict) or any(
             not doc.get("dual") or k not in {str(a) for a in selected}
