@@ -24,6 +24,9 @@ MULTIPLIER_OPTIONS = (*(str(n) for n in range(1, ORB_MAX_MULTIPLIER + 1)), MAX_M
 STRATEGIES = ("AUTO", "战斗轴")
 SPIRAL_BATTLES = {"mob": "道中小怪", "boss": "关底 BOSS"}
 SPIRAL_AUTO_MODES = ("NORMAL", "FULL")
+ENERGY_CONTINUE, ENERGY_STOP, ENERGY_RETREAT = SPIRAL_ENERGY_ACTIONS = (
+    "按计划继续", "停在地图", "撤退结算"
+)
 SPIRAL_SUPPLIES = ("能量回复+5", "DP全回复（有击破修复）", "技能使用次数回复3次")
 BASIC = "全程普攻"
 SKIRMISH_STRATEGIES = (*STRATEGIES, BASIC)
@@ -80,11 +83,12 @@ def validate_axis(actions, skills):
 class SpiralBattle:
     strategy: str = "AUTO"
     axis_doc: dict | None = None
+    auto_mode: str = "NORMAL"
 
     @property
     def description(self):
         if self.strategy == "AUTO":
-            return "AUTO"
+            return f"AUTO {self.auto_mode}"
         return self.axis_doc["name"] if self.axis_doc else "待选战斗轴"
 
 
@@ -116,6 +120,10 @@ class Settings:
     spiral_start_floor: int = SPIRAL_FLOORS[-1]
     spiral_mob_auto: str = SPIRAL_AUTO_MODES[0]
     spiral_supply: str = SPIRAL_SUPPLIES[0]
+    spiral_boss_swap: bool = False
+    spiral_reserve_single_use: bool = True
+    spiral_energy_before: str = ENERGY_CONTINUE
+    spiral_energy_after: str = ENERGY_CONTINUE
     spiral_card_priority: list[int | list[int]] = field(default_factory=list)
     spiral_combat: dict[str, SpiralBattle] = field(
         default_factory=lambda: {key: SpiralBattle() for key in SPIRAL_BATTLES}
@@ -153,8 +161,16 @@ class Settings:
         if kind == "mob" and self.active_order.enabled and self.active_order.has_mob:
             # 有循环轴时没有空档，不校验或运行旧的单轴副本。
             if self.spiral_order.loop or not profile.axis_doc:
-                return SpiralBattle()
+                return SpiralBattle(auto_mode=profile.auto_mode)
         return profile
+
+    @property
+    def supply_description(self):
+        return self.spiral_supply + (" · 换掉落卡为储备战斗卡" if self.spiral_boss_swap else "")
+
+    @property
+    def energy_description(self):
+        return f"能量用尽 · BOSS 前{self.spiral_energy_before} · BOSS 战及之后{self.spiral_energy_after}"
 
     @property
     def combat_description(self):
@@ -229,14 +245,25 @@ class Settings:
         if self.mode not in MODES or not self.title.strip():
             raise ValueError("请填写准确的游戏窗口标题和任务类型")
         if self.is_spiral:
-            if self.spiral_mob_auto != "FULL":
+            if type(self.spiral_reserve_single_use) is not bool:
+                raise ValueError("一次性增益卡强制储备开关无效")
+            if type(self.spiral_boss_swap) is not bool:
+                raise ValueError("BOSS 前换卡开关无效")
+            if self.spiral_mob_auto != "FULL" or self.spiral_boss_swap:
                 validate_priority(self.spiral_card_priority)
+            for key, label in SPIRAL_BATTLES.items():
+                if self.spiral_combat[key].auto_mode not in SPIRAL_AUTO_MODES:
+                    raise ValueError(f"{label}战斗 AUTO 请选择 NORMAL 或 FULL")
             self.active_order.validate(skills)
             self.spiral_route.validate()
             if self.spiral_mob_auto not in SPIRAL_AUTO_MODES:
                 raise ValueError("跑图 AUTO 请选择 NORMAL 或 FULL")
             if self.spiral_supply not in SPIRAL_SUPPLIES:
                 raise ValueError("请选择 BOSS 前的补给方式")
+            if any(action not in SPIRAL_ENERGY_ACTIONS for action in (
+                self.spiral_energy_before, self.spiral_energy_after
+            )):
+                raise ValueError("请选择 BOSS 前后的能量用尽处理方式")
             self.spiral_items  # 同时检查备用顺序
             if (
                 type(self.spiral_start_floor) is not int

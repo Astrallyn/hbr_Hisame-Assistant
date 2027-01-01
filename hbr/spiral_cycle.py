@@ -1,11 +1,10 @@
 """从主界面进入迷宫。每局核对出击与结算，结束后才记入进度。"""
 
-from .settings import MAX_MULTIPLIER
-from .spiral_combat import Combat, battle_kind
+from .settings import ENERGY_RETREAT, MAX_MULTIPLIER
+from .spiral_combat import Combat, battle_kind, fast_route_auto
 from .spiral_entry import Actions, deploy, retreat
 from .spiral_field import assist, enter
 from .spiral_motion import arrow_side, exit_side, walk
-from .vision import recognize_line
 
 
 def confirmation(cfg, skills):
@@ -37,9 +36,13 @@ def confirmation(cfg, skills):
     else:
         summary = f"{cfg.spiral_start_floor}F · ×{cfg.spiral_multiplier} · 达到设定战斗场数后撤退"
         summary += "\n不足指定倍率时先用完剩余道具，下一局再换。"
+    energy = cfg.energy_description
+    if ENERGY_RETREAT in (cfg.spiral_energy_before, cfg.spiral_energy_after):
+        energy += "。提前撤退也计一局，按计划进入下一局。"
     return (
         f"一键循环 · 消耗顺序 {cfg.spiral_item_description} · {route.description()}\n{summary}\n"
-        f"{cfg.combat_description}\n{special}BOSS 前补给 · {cfg.spiral_supply}\n"
+        f"{cfg.combat_description}\n{special}BOSS 前补给 · {cfg.supply_description}\n"
+        f"{energy}\n"
         "从主界面或选层页开始。将用当前队伍自动出击，撤退并结算。停止助手不会关闭游戏 AUTO。"
     )
 
@@ -53,6 +56,7 @@ class Trip(Combat):
         self.done = self.side = self.steps = 0
         self.last_stop = -2
         self.since = driver.control.elapsed()
+        self.early_retreat = False
         super().__init__(driver, skills)
         # deploy 已确认局内画面。
         self.armed = True
@@ -87,7 +91,7 @@ class Trip(Combat):
 
     @property
     def finished(self):
-        return self.done >= self.total
+        return self.early_retreat or self.done >= self.total
 
     def prepare_needed(self, number):
         return False
@@ -115,8 +119,8 @@ class Trip(Combat):
         if self.transition_read is None and (
             self.missing() or self.must_stop() or final
         ):
-            state, confidence = recognize_line(frame[40:71, 404:518])
-            if state in ("autoon", "autooff") and confidence >= 0.93:
+            state = fast_route_auto(frame)
+            if state:
                 self.fast_until = 0
                 self.returned_to_field()
                 if self.missing() and not self.side:
@@ -229,7 +233,9 @@ def execute(driver, skills, progress):
             )
             cfg.spiral_multiplier = str(amount)
             trip = Trip(driver, skills, leg)
-            assist(driver, skills=skills, combat=trip, handle_scene=trip.handle)
+            stopped = assist(driver, skills=skills, combat=trip, handle_scene=trip.handle)
+            if stopped:
+                return f"{stopped} · 已结算 {completed} 局，本局 {trip.done} 战"
             if not trip.finished:
                 raise RuntimeError("本局未完成，停止下一局")
             completed += 1

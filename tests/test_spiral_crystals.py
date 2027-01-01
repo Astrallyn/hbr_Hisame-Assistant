@@ -1,0 +1,135 @@
+"""使用国服卡库验证单色结晶替换和一次性卡的发动、储备。"""
+
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+from hbr.settings import Settings, SPIRAL
+from hbr.spiral_cards import boss_swap, catalog, crystal_bonus, discard_slot
+from hbr.spiral_field import Pickup, assist
+from hbr.spiral_field_screen import ACTIVE_X, CENTERS, Scene
+from hbr.vision import Screen
+
+
+def cards(*numbers):
+    return tuple(313000000 + n for n in numbers)
+
+
+class CrystalTests(TestCase):
+    def test_weaker_active_crystal_loses_priority_for_this_replacement(self):
+        priority = list(cards(93, 107, 90, 8, 154))
+        original = priority.copy()
+        for active, slot in ((cards(93, 107, 90, 8), 0), (cards(107, 8, 93, 90), 2)):
+            self.assertEqual(discard_slot(priority, active, cards(154)[0]), slot)
+            self.assertEqual(boss_swap(priority, active, cards(154)), (0, slot))
+        self.assertEqual(priority, original)
+        # 强卡已离开、同档、未命中列表时，不得借用这个规则。
+        self.assertIsNone(discard_slot(cards(93, 90, 8, 70, 154), cards(93, 90, 8, 70), cards(154)[0]))
+        self.assertIsNone(discard_slot(priority, cards(93, 107, 90, 8), cards(19)[0]))
+        self.assertIsNone(discard_slot(cards(96, 105, 90, 8, 154), cards(96, 105, 90, 8), cards(154)[0]))
+
+    def test_redundant_crystal_before_unlisted_or_lower_priority_card(self):
+        active = cards(106, 92, 8, 90)
+        self.assertEqual(discard_slot(cards(92, 106, 154), active, cards(154)[0]), 1)
+        # 同色新卡仍先与最强卡比较，不能因已有弱卡而重复发动。
+        self.assertIsNone(discard_slot(cards(97, 106, 92), active, cards(97)[0]))
+
+    def test_catalog(self):
+        self.assertIsNone(crystal_bonus(cards(90)[0]))
+        for start, group, strength in (
+            (91, "红蓝黄灰紫", 0), (96, "红蓝黄灰紫红蓝黄灰", 1),
+            (105, "红蓝黄灰紫", 1), (110, "红蓝黄灰紫红蓝黄灰", 2),
+        ):
+            for number, color in enumerate(group, start):
+                key, = cards(number)
+                self.assertEqual(crystal_bonus(key), (color, strength), catalog()[key].effect)
+
+    def test_stronger_replaces_same_color_even_with_reversed_priority(self):
+        for old, new in ((91, 96), (92, 106), (106, 116), (93, 117), (104, 113), (95, 114)):
+            with self.subTest(old=old, new=new):
+                self.assertEqual(discard_slot(cards(old, new), cards(90, old, 3, 4),
+                                              cards(new)[0]), 1)
+                self.assertIsNone(discard_slot(cards(old, new), cards(90, new, 3, 4),
+                                               cards(old)[0]))
+
+    def test_equal_or_already_stronger_never_displaces_other_cards(self):
+        for active in (cards(96, 90, 2, 3), cards(91, 110, 2, 3), cards(105, 90, 2, 3)):
+            self.assertIsNone(discard_slot(cards(105, 91, 96, 110), active, cards(105)[0]))
+        self.assertIsNone(discard_slot(cards(91), cards(91, 2, 3, 4), cards(110)[0]))
+
+    def test_other_colors_and_all_color_keep_normal_priority(self):
+        for old, new in ((90, 91), (110, 90), (110, 92)):
+            self.assertEqual(discard_slot(cards(new, old, 1, 2), cards(old, 1, 2, 3),
+                                          cards(new)[0]), 3)
+
+    def test_preselect_skips_covered_only_when_full(self):
+        offer = Scene("cards", cards(91, 92, 93), (False,) * 3)
+        for full, index in ((True, 1), (False, 0)):
+            pickup, send = Pickup(), Mock(return_value=True)
+            for _ in range(2):
+                pickup.choose(offer, cards(91, 92, 110), send, cards(110), full=full)
+            self.assertEqual(send.call_args.args[1], (CENTERS[index], 320))
+
+    def test_recheck_actual_slots_at_replace(self):
+        priority = [list(cards(91, 110))]
+        for old, new in ((91, 110), (110, 91)):
+            pickup, send = Pickup(), Mock(return_value=True)
+            confirm = Scene("confirm", cards(new))
+            pickup.confirm(confirm, send)
+            scene = Scene("replace", cards(1, 2, old, 90))
+            pickup.replace(scene, priority, send)
+            pickup.replace(scene, priority, send)
+            pickup.confirm(confirm, send)
+            points = [call.args[1] for call in send.call_args_list]
+            if old == 91:
+                self.assertEqual(points, [(910, 454)] + [(ACTIVE_X[2], 380)] * 2 + [(910, 454)])
+            else:
+                self.assertEqual(points, [(910, 454), (1210, 100), (360, 454)])
+
+
+class SingleUseTests(TestCase):
+    def play(self, number, priority, *, reserve=True, active=None, mode="NORMAL", once=False):
+        cfg = Settings(mode=SPIRAL, spiral_reserve_single_use=reserve,
+                       spiral_card_priority=priority, spiral_mob_auto=mode)
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        frame[::2] = 255
+        driver = SimpleNamespace(cfg=cfg, control=Mock(version=1), log=Mock(), window=Mock())
+        driver.control.elapsed.return_value = 0
+        driver.window.capture.return_value = frame
+        confirm = Scene("confirm", cards(number))
+        scenes = [confirm]
+        if active:
+            replace = Scene("replace", active)
+            scenes.extend((replace, replace, confirm))
+        frames = [(1, frame, Screen([], {})) for _ in scenes]
+        with patch("hbr.spiral_field.frames", return_value=frames), \
+             patch("hbr.spiral_field.read_scene", side_effect=scenes):
+            assist(driver, once=once)
+        return [c.args[0] for c in driver.window.click.call_args_list]
+
+    def test_only_listed_single_use_cards_are_released(self):
+        priority = [list(cards(18, 19)), *cards(154)]
+        for n in (18, 19, 154):
+            self.assertEqual(self.play(n, priority), [(360, 454)])
+            self.assertEqual(self.play(n, priority, reserve=False), [(910, 454)])
+        self.assertEqual(self.play(155, priority, reserve=False), [(360, 454)])
+        self.assertEqual(self.play(8, priority), [(910, 454)])
+
+    def test_full_zone_uses_regular_priority_and_can_return_to_reserve(self):
+        active = cards(8, 107, 90, 70)
+        self.assertEqual(self.play(154, [*active, *cards(154)], reserve=False, active=active),
+                         [(910, 454), (1210, 100), (360, 454)])
+        self.assertEqual(self.play(154, [*cards(154), *active], reserve=False, active=active),
+                         [(910, 454), (ACTIVE_X[3], 380), (ACTIVE_X[3], 380), (910, 454)])
+
+    def test_listed_single_use_replaces_covered_yellow_crystal(self):
+        active = cards(8, 93, 107, 90)
+        self.assertEqual(self.play(18, [*active, *cards(18)], reserve=False, active=active),
+                         [(910, 454), (ACTIVE_X[1], 380), (ACTIVE_X[1], 380), (910, 454)])
+
+    def test_full_auto_does_not_click_but_manual_pickup_uses_setting(self):
+        self.assertEqual(self.play(154, cards(154), reserve=False, mode="FULL"), [])
+        self.assertEqual(self.play(154, cards(154), reserve=False, mode="FULL", once=True),
+                         [(910, 454)])

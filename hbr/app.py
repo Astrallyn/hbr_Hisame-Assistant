@@ -90,7 +90,10 @@ class App:
         self.vars = {
             k: tk.StringVar(value=str(v))
             for k, v in asdict(self.cfg).items()
-            if k not in ("axis", "axis_doc", "spiral_card_priority", "spiral_combat", "spiral_order", "spiral_route", "spiral_fallback_items")
+            if k not in (
+                "axis", "axis_doc", "spiral_card_priority", "spiral_combat", "spiral_order",
+                "spiral_route", "spiral_fallback_items", "spiral_boss_swap", "spiral_reserve_single_use",
+            )
         }
         self.spiral_priority = list(self.cfg.spiral_card_priority)
         self.status = tk.StringVar(value="待命")
@@ -179,8 +182,10 @@ class App:
             "spiral_item",
             "spiral_multiplier",
             "spiral_start_floor",
+            "spiral_mob_auto",
         ):
             self.vars[k].trace_add("write", lambda *_: self.update_summary())
+        self.combat.boss_swap.trace_add("write", lambda *_: self.spiral_page.refresh())
 
     def dashboard(self, page):
         page.columnconfigure(0, weight=55, uniform="cards")
@@ -540,6 +545,8 @@ class App:
             axis_doc=active,
             spiral_card_priority=deepcopy(self.spiral_priority),
             spiral_combat=self.combat.spiral_profiles(),
+            spiral_boss_swap=self.combat.boss_swap.get(),
+            spiral_reserve_single_use=self.spiral_page.reserve_single_use.get(),
             spiral_order=deepcopy(self.spiral_page.battles.order.plan),
             spiral_route=self.spiral_page.route_snapshot(values["mode"] == SPIRAL),
             spiral_fallback_items=list(self.spiral_page.fallback_items),
@@ -638,7 +645,7 @@ class App:
                 desc = "处理当前拾取、增益卡和饰品提示。请核对奖励倍率。"
                 if action == "assist":
                     desc = f"{cfg.combat_description}\n请从设置的起始层入场后开启辅助。跑图已开时会重新选择模式。"
-                    desc += f"\nBOSS 前补给 · {cfg.spiral_supply}\nNORMAL 按优先级选卡和替换，FULL 由游戏选卡。停止辅助不会关闭游戏 AUTO。"
+                    desc += f"\nBOSS 前补给 · {cfg.supply_description}\n{cfg.energy_description}\n跑图 NORMAL 按优先级选卡和替换，FULL 由游戏选卡。停止辅助不会关闭游戏 AUTO。"
                     desc += "\n根据换层画面识别 55F 起每 5 层的 BOSS，请留意首次进战时 AUTO 的切换。"
             if not messagebox.askokcancel(
                 "梦幻螺旋实机操作",

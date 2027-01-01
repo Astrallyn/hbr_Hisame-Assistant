@@ -12,6 +12,7 @@ from .settings import (
     SPIRAL,
     SPIRAL_BATTLES,
     SPIRAL_AUTO_MODES,
+    SPIRAL_ENERGY_ACTIONS,
     SPIRAL_SUPPLIES,
 )
 from .ui_kit import card, button, frame, label, font, px, TEAL, CARD, PALE, MUTED
@@ -47,7 +48,7 @@ class SpiralPicker:
         label(box, self.name, 11, bold=True).pack(fill="x")
         self.mode = ttk.Combobox(
             box,
-            values=("AUTO", "自定义战斗轴"),
+            values=(*(f"AUTO {mode}" for mode in SPIRAL_AUTO_MODES), "自定义战斗轴"),
             state="readonly",
             width=10,
             font=font(),
@@ -61,11 +62,18 @@ class SpiralPicker:
         self.picker.bind("<<ComboboxSelected>>", self.choose)
 
     def reload(self):
-        self.records = axis_store.listing(axis_store.library(self.key))
-        self.picker["values"] = [name for _, name, _, _ in self.records]
+        self.records = axis_store.available(self.key, dual=False)
+        self.picker["values"] = [axis_store.record_name(r, self.key) for r in self.records]
 
     def switch(self, event=None):
-        if self.key == "mob" and not self.app.control and self.mode.current() == 1:
+        if self.app.control:
+            return self.refresh()
+        index = self.mode.current()
+        if 0 <= index < len(SPIRAL_AUTO_MODES):
+            self.profile.strategy = "AUTO"
+            self.profile.auto_mode = SPIRAL_AUTO_MODES[index]
+            return self.app.update_summary()
+        if self.key == "mob":
             self.profile.strategy = "战斗轴"
             order = self.app.spiral_page.battles.order
             if order.plan.has_mob:
@@ -75,17 +83,12 @@ class SpiralPicker:
                 self.app.update_summary()
                 self.app.spiral_page.edit_battle("order")
             return
-        if (
-            not self.app.control
-            and self.mode.current() == 1
-            and not self.profile.axis_doc
-        ):
+        if not self.profile.axis_doc:
             self.reload()
             if not self.records:
                 self.refresh()
                 return self.app.spiral_page.edit_battle(self.key)
-        if not self.app.control:
-            self.profile.strategy = "AUTO" if self.mode.current() == 0 else "战斗轴"
+        self.profile.strategy = "战斗轴"
         self.app.update_summary()
 
     def choose(self, event=None):
@@ -109,7 +112,7 @@ class SpiralPicker:
         locked = self.app.control is not None
         auto = self.profile.strategy == "AUTO"
         self.mode.configure(state="disabled" if locked else "readonly")
-        self.mode.current(0 if auto else 1)
+        self.mode.set(self.profile.description if auto else "自定义战斗轴")
         self.picker.configure(state="disabled" if locked or auto else "readonly")
         if auto:
             self.picker.pack_forget()
@@ -171,11 +174,30 @@ class TaskCombat:
             state="readonly",
         )
         self.supply.pack(side="left", fill="x", expand=True, padx=(px(4), 0))
+        from .spiral_route_ui import toggle
+
+        swap = frame(self.spiral)
+        swap.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(px(5), 0))
+        self.boss_swap, swap_button = toggle(
+            swap, "BOSS 前用储备战斗卡替换掉落卡", app.cfg.spiral_boss_swap
+        )
+        energy = frame(self.spiral)
+        energy.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(px(5), 0))
+        label(energy, "能量用尽", 10, bold=True).pack(side="left")
+        self.energy_choices = []
+        for text, key in (("BOSS 前", "spiral_energy_before"), ("BOSS 后", "spiral_energy_after")):
+            label(energy, text, 9, MUTED).pack(side="left", padx=(px(7), px(3)))
+            choice = ttk.Combobox(
+                energy, values=SPIRAL_ENERGY_ACTIONS, textvariable=app.vars[key],
+                width=6, font=font(9), state="readonly",
+            )
+            choice.pack(side="left", fill="x", expand=True)
+            self.energy_choices.append(choice)
         self.spiral_note = label(self.spiral, "", 9, MUTED)
         self.spiral_note.grid(
-            row=2, column=0, columnspan=2, sticky="ew", pady=(px(6), 0)
+            row=4, column=0, columnspan=2, sticky="ew", pady=(px(6), 0)
         )
-        self.actions = []
+        self.actions = [swap_button]
         self.regular = box = frame(container)
         bar = frame(box)
         bar.pack(fill="x")
@@ -221,6 +243,8 @@ class TaskCombat:
                 state="disabled" if self.app.control else "readonly"
             )
             self.supply.configure(state="disabled" if self.app.control else "readonly")
+            for choice in self.energy_choices:
+                choice.configure(state="disabled" if self.app.control else "readonly")
             for row in self.pickers.values():
                 row.refresh()
             for btn in self.actions:

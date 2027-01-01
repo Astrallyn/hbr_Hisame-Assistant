@@ -206,9 +206,44 @@ def identify_card(frame, cx, offset, title, text):
     if not key and by_title and traits(normalized(text)):
         if not any(signature == traits(normalized(text))
                    for _, signature in effects()[by_title]):
-            return None
+            return None, text
     key = key or by_title
     return (key if agrees(key) else None), text
+
+
+def battle_settlement(words):
+    """战斗 AUTO 停止时可能逐页停留。与撤退后的整局结算分开。"""
+    lines = [(canonical(t), x, y) for t, (x, y), score in words if score >= 0.82]
+
+    def near(label, cx, cy):
+        return any(t == label and abs(x - cx) <= 40 and abs(y - cy) <= 16
+                   for t, x, y in lines)
+
+    if near("点击画面继续", 640, 451):
+        for t, x, y in lines:
+            if abs(x - 700) >= 85 or abs(y - 360) >= 18:
+                continue
+            if re.fullmatch(r"获得.{1,10}因子(?:lv\d+)?", t):
+                return "factor"
+            if re.fullmatch(r"获得开眼碎晶(?:.{1,3}属性)?", t):
+                return "crystal"
+    if (
+        near("战斗奖励", 111, 33) and near("获取讨伐分数", 158, 145)
+        and (near("获取gp", 129, 248) or near("获取道具", 135, 359))
+    ):
+        return "battle_reward"
+    if near("有色结晶持有情况", 640, 90) and any(
+        abs(x - 640) <= 40 and abs(y - 130) <= 16
+        and "同色的有色结晶" in t and "讨伐分数奖励" in t
+        for t, x, y in lines
+    ):
+        return "crystal_summary"
+    if (
+        near("已将能量用尽", 640, 340) and near("ok", 640, 553)
+        and near("能量", 80, 50) and not any(t == "取消" for t, _, _ in lines)
+    ):
+        return "energy_empty"
+    return None
 
 
 def read_scene(frame, screen, *, auto_cards=False, track_active=False):

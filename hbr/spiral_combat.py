@@ -11,7 +11,8 @@ from .party_read import command_page, panel, target_page
 from .settings import SPIRAL_BATTLES
 from .spiral_order import Rotation
 from .spiral_active import ActiveCards
-from .spiral_field_screen import SUPPLY_TITLES
+from .spiral_field_screen import SUPPLY_TITLES, battle_settlement
+from .spiral_rewards import popup
 from .spiral_enemies import is_dual, is_gold
 from .vision import recognize_line
 
@@ -27,7 +28,7 @@ def save_auto_error(frame, log):
     path = ROOT / "diagnostics" / f"spiral_auto_{datetime.now():%Y%m%d_%H%M%S_%f}.png"
     try:
         path.parent.mkdir(exist_ok=True)
-        buttons = cv2.vconcat([frame[0:96, 130:350], frame[544:640, -220:]])
+        buttons = cv2.hconcat([frame[0:96, 130:540], frame[544:640, 1060:1280]])
         ok, data = cv2.imencode(".png", buttons)
         if not ok:
             raise ValueError("无法编码截图")
@@ -58,6 +59,17 @@ def battle_kind(floor):
     return "boss" if floor >= 55 and floor % 5 == 0 else "mob"
 
 
+def fast_route_auto(frame):
+    """弹窗后仍能读到跑图 AUTO，按钮变暗时交给全屏识别，不提前计战。"""
+    button = frame[40:71, 404:518]
+    if button.max() < 220:
+        return None
+    state, confidence = recognize_line(button)
+    if state in ("autoon", "autooff") and confidence >= 0.93:
+        return state
+    return None
+
+
 def battle_auto(frame):
     # 不等全屏 OCR，左上角只读战斗按钮。跑图按钮在 x=464。
     crop = frame[28:57, 196:308]
@@ -83,6 +95,16 @@ def auto_ready(frame):
     return text == "开始行动" and score >= 0.92
 
 
+def battle_menu(frame):
+    """国服战斗菜单紧邻 AUTO OFF，跑图菜单另在 x=596、711。"""
+    options = {}
+    for mode, x, radius in (("NORMAL", 382, 43), ("FULL", 495, 30)):
+        text, score = recognize_line(frame[30:54, x - radius:x + radius])
+        if text == mode.lower() and score >= 0.90:
+            options[mode] = (x, 42)
+    return options
+
+
 class Combat:
     def __init__(self, driver, skills):
         self.driver, self.skills = driver, skills
@@ -91,6 +113,8 @@ class Combat:
         self.transition_read = None
         self.fast_until = 0
         self.supply_seen = False
+        self.boss_seen = False
+        self.boss_swap = None
         self.route_verified = False
         self.mode_selected = False
         self.reset_route_request()
@@ -98,12 +122,19 @@ class Combat:
         self.rotation = Rotation(driver.cfg.active_order)
         self.cards = ActiveCards()
         self.gold_floor = None
+        self.auto_mode = None
         self.returned_to_field()
 
     def before_boss(self):
         self.armed = self.supply_seen = True
         self.fast_until = self.driver.control.elapsed() + 2
         self.returned_to_field()
+        if self.driver.cfg.spiral_boss_swap:
+            from .spiral_reserve import BossSwap
+
+            self.boss_swap = BossSwap(self.driver, self.cards)
+            self.route_verified = False
+            self.fast_until = 0
 
     def check_battle(self, boss):
         """固定场数的路线在操作前核对本场类型。"""
@@ -151,51 +182,79 @@ class Combat:
     def reset_auto(self):
         self.clicks = ClickAttempts()
         self.awaiting_command = False
+        self.auto_action = None
+        self.auto_sample = None
         self.retry_at = 0
-        self.auto_target = None
-        self.auto_sample = None
 
-    def request_auto(self, target, label):
-        driver = self.driver
-        if not self.clicks.send(driver.window, (251, 42), driver.log, hold=AUTO_HOLD):
-            return
-        self.auto_target = target
-        self.auto_sample = None
-        n = self.clicks.sent
-        delay = AUTO_RETRY_DELAYS[min(n, len(AUTO_RETRY_DELAYS)) - 1]
-        self.retry_at = driver.control.elapsed() + (
-            AUTO_FINAL_WAIT if self.clicks.exhausted else delay
-        )
-        driver.log(
-            f"{label} · 请求{'开启' if target else '关闭'}战斗 AUTO · 第 {n} 次"
-        )
-
-    def stable_auto(self, version, now, active):
+    def stable_auto(self, version, now, state):
         sample = self.auto_sample
-        if sample is None or sample[:2] != (version, active):
-            self.auto_sample = (version, active, now)
+        if sample is None or sample[:2] != (version, state):
+            self.auto_sample = (version, state, now)
             return False
         return now - sample[2] >= AUTO_SAMPLE_GAP
 
-    def waiting_for_auto(self, frame, version, now, active, label):
-        # AUTO 是开关。立即检查成功，但只有冷却结束后仍连续读到原状态才补点。
-        if active != self.auto_target and now < self.retry_at:
+    def sync_auto(self, frame, version, active, mode, label):
+        """分别等待关停、展开菜单、选择档位。单帧跳变不能触发反向点击。"""
+        driver = self.driver
+        control = driver.control
+        now = control.elapsed()
+        if version != control.version:
             self.auto_sample = None
-            return True
-        if not self.stable_auto(version, now, active):
-            return True
-        if active == self.auto_target:
-            self.driver.log(f"{label} · 已确认战斗 AUTO {'ON' if active else 'OFF'}")
-            self.reset_auto()
             return False
+        pending = self.auto_action
+        selected = active and mode and pending == mode
+        matched = active == bool(mode) and (not active or mode == self.auto_mode or selected)
+        if matched:
+            if pending:
+                if not self.stable_auto(version, now, active):
+                    return False
+                driver.log(f"{label} · 已确认战斗 AUTO {mode or 'OFF'}")
+                self.reset_auto()
+            self.auto_sample = None
+            self.auto_mode = mode
+            self.confirmed_auto = active
+            return True
+
+        if now < self.retry_at:
+            self.auto_sample = None
+            return False
+        point = (251, 42)
+        if active:
+            action = "关闭"
+        else:
+            menu = battle_menu(frame)
+            if len(menu) == 1 or (not menu and pending == mode):
+                # 菜单尚未展开完整，或选档后还在等 ON。不要把开关点回去。
+                self.auto_sample = None
+                return False
+            if menu:
+                action, point = mode, menu[mode]
+            else:
+                action = "展开"
+
+        # 关闭要抢在首回合前，开启、选档及补点前需要连续两帧确认。
+        if not active or pending or self.confirmed_auto == bool(mode):
+            if not self.stable_auto(version, now, action):
+                return False
+        control.wait()
+        if version != control.version:
+            self.auto_sample = None
+            return False
+        if action != pending:
+            self.clicks = ClickAttempts()
         if self.clicks.exhausted:
-            save_auto_error(frame, self.driver.log)
-            raise RuntimeError(
-                f"{label} · 未能切换战斗 AUTO · 已点击 {self.clicks.sent} 次，"
-                f"仍识别为 {'ON' if active else 'OFF'}"
+            save_auto_error(frame, driver.log)
+            raise RuntimeError(f"{label} · 战斗 AUTO {action}后未确认画面变化，请核对游戏菜单")
+        if self.clicks.send(driver.window, point, driver.log, hold=AUTO_HOLD):
+            self.auto_action = action
+            self.auto_mode = self.auto_sample = None
+            n = self.clicks.sent
+            delay = AUTO_RETRY_DELAYS[min(n, len(AUTO_RETRY_DELAYS)) - 1]
+            self.retry_at = control.elapsed() + (
+                AUTO_FINAL_WAIT if self.clicks.exhausted else delay
             )
-        self.request_auto(self.auto_target, label)
-        return True
+            driver.log(f"{label} · 战斗 AUTO · {action} · 第 {n} 次")
+        return False
 
     def transition(self, target, now):
         self.fast_until = now + 4
@@ -204,6 +263,7 @@ class Combat:
         if target and not self.transition_read:
             self.floor = target
             self.supply_seen = False
+            self.boss_swap = None
             self.armed = True
             self.transition_read = target
             self.returned_to_field()
@@ -227,14 +287,18 @@ class Combat:
         active = battle_auto(frame)
         if active is not False:
             self.first_turn = None
+        if self.boss_swap:
+            if active is None:
+                return self.boss_swap.pause_route(frame, version)
+            driver.log("已进入战斗，停止 BOSS 前换卡")
+            self.boss_swap = None
         if active is None:
             self.auto_sample = None
             # BOSS 前只要仍在自动跑图，就不让全屏文字检测占用进战时机。
             if self.route_verified and (
                 self.supply_seen or battle_kind(self.floor) == "boss"
             ):
-                text, confidence = recognize_line(frame[40:71, 404:518])
-                if text == "autoon" and confidence >= 0.9:
+                if fast_route_auto(frame) == "autoon":
                     self.route_visible = True
                     self.returned_to_field()
                     return True
@@ -250,23 +314,19 @@ class Combat:
         kind = "boss" if self.supply_seen else battle_kind(self.floor)
         if self.started is None:
             self.check_battle(kind == "boss")
+            # 用实际进战记录区分阶段，换层和补给本身不算打过 BOSS。
+            if kind == "boss":
+                self.boss_seen = True
             self.started = now
         if now - self.started > driver.cfg.battle_timeout:
-            if self.auto_target is not None or self.awaiting_command:
+            if self.auto_action is not None or self.awaiting_command:
                 save_auto_error(frame, driver.log)
             if self.awaiting_command:
                 raise RuntimeError("等待「开始行动」亮起超时，未在过场中点击战斗 AUTO")
             raise RuntimeError("等待螺旋战斗结束超时")
         label = SPIRAL_BATTLES[kind]
-        # 进场动画中左上角会先显示 OFF。只有开启需要等指令页，关闭仍抢在首回合前。
-        if not active and self.auto_target is True and not self.ready_to_enable(frame, label):
-            return True
         if active:
             self.awaiting_command = False
-        if self.auto_target is not None and self.waiting_for_auto(
-            frame, version, now, active, label
-        ):
-            return True
         if not self.chosen:
             key = "dual" if kind == "boss" else "gold"
             special = driver.cfg.spiral_order.special.get(key)
@@ -290,22 +350,13 @@ class Combat:
                         kind, self.cards.ids, driver.log
                     )
                 self.chosen = True
-        want_auto = (
-            self.chosen
-            and self.override is None
-            and driver.cfg.spiral_default(kind).strategy == "AUTO"
-        )
-        if active != want_auto:
-            if want_auto and not self.ready_to_enable(frame, label):
-                return True
-            if (want_auto or self.confirmed_auto == want_auto) and not self.stable_auto(
-                version, now, active
-            ):
-                return True
-            self.request_auto(want_auto, label)
+        profile = driver.cfg.spiral_default(kind)
+        want_auto = self.chosen and self.override is None and profile.strategy == "AUTO"
+        mode = profile.auto_mode if want_auto else None
+        if want_auto and not active and not self.ready_to_enable(frame, label):
             return True
-        self.confirmed_auto = active
-        self.auto_sample = None
+        if not self.sync_auto(frame, version, active, mode, label):
+            return True
         if not want_auto and not self.axis_ran:
             from .axis_live import FirstTurnCheck, manual_command
 
@@ -343,6 +394,9 @@ class Combat:
 
         def field_visible(screen):
             nonlocal returned
+            if battle_settlement(screen.words) or popup(screen.words):
+                # 只结束战斗轴。等实际返回地图再计数，弹窗由道中流程依次核对。
+                return True
             words = "".join(t for t, _, score in screen.words if score >= 0.75)
             returned = (
                 (
@@ -351,7 +405,6 @@ class Combat:
                 )
                 or "请选择要获取的卡片" in words
                 or any(title in words for title in SUPPLY_TITLES)
-                or ("潜在天赋" in words and "点击画面继续" in words)
                 or (
                     any(t in words for t in ("已获得", "已获取"))
                     and "点击画面继续" in words
