@@ -96,7 +96,7 @@ class Preferences:
         )
         self.notices.pack(anchor="w", pady=(px(8), px(4)))
         help_text = (
-            "每个版本只自动弹窗一次。关闭后仍可手动检查和查看公告。"
+            "每版只提醒一次。免安装版可在最新公告中一键更新。"
             if self.updates
             else "当前版本未配置更新渠道，检查更新和公告已停用。"
         )

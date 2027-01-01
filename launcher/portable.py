@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -129,4 +130,12 @@ with zipfile.ZipFile(
             if path.name in {"settings.json", "appearance.json", "run.log"}:
                 raise ValueError("检测到运行配置")
             z.write(path)
+runtime_key = runpy.run_path(str(src / "hbr/update_install.py"))["runtime_key"]
+key = runtime_key(runtime)
+with zipfile.ZipFile(
+    f"Hisame-Assistant-{tag}-{key}.hbrupdate", "x", zipfile.ZIP_DEFLATED, compresslevel=4
+) as patch:
+    for path in sorted(out.rglob("*")):
+        if path.is_file() and not path.is_relative_to(runtime) and path.suffix != ".pyc":
+            patch.write(path)
 print("打包完成", tag)

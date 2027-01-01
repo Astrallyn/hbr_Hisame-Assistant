@@ -4,7 +4,6 @@ from time import sleep
 import ctypes as c
 from ctypes import wintypes as w
 import cv2
-import numpy as np
 from .foreground import Input, send_input
 from .window import dpi_aware, foreground
 from .background import BackgroundWindow, manual_input
@@ -13,6 +12,9 @@ from .party_read import (
     face,
     panel,
     panel_scores,
+    panel_confirmed,
+    kishin_focus,
+    CONTROL_CANCEL_X,
     command_page,
     exchanged,
     template,
@@ -20,7 +22,7 @@ from .party_read import (
     similarity,
 )
 from .party_data import assemble, TEAMS
-from .axis_special import change_preview, change_visible, ghost_point, skill_layout, skill_offset
+from .axis_special import change_preview, change_visible, ghost_turns, limiter_focused, skill_layout, skill_offset
 from .skill_elements import badge_strip, element
 from .window import pressed
 from time import monotonic
@@ -39,34 +41,15 @@ class Key(c.Structure):
     ]
 
 
-def arrow(release):
+def skill_key(release, *, cancel=False):
     event = Input()
     event.kind = 1
     key = Key.from_buffer(event, Input.mouse.offset)
-    key.scan = 0x50
-    key.flags = 0x9 | (2 if release else 0)
+    # 技能页取消使用 Backspace，只有向下键带扩展键标记。
+    key.scan = 0x0E if cancel else 0x50
+    key.flags = (0x8 if cancel else 0x9) | (2 if release else 0)
     if send_input(1, c.byref(event), c.sizeof(event)) != 1:
-        raise RuntimeError("方向键未发送")
-
-
-def selected_line(frame):
-    count, offset = skill_layout(frame)
-    if similarity(template("ring"), frame[166+offset:226+offset, 399:427]) > 0.60:
-        return 1
-    scores = []
-    for x, y in ((1237, 196), (1215, 320), (1192, 443))[:count]:
-        y += offset
-        patch = frame[y - 35 : y + 35, x - 12 : x + 12]
-        scores.append(
-            int(
-                np.count_nonzero(
-                    (patch[:, :, 0] > 200)
-                    & (patch[:, :, 1] > 168)
-                    & (patch[:, :, 2] > 222)
-                )
-            )
-        )
-    return 1 + int(np.argmax(scores)) if max(scores) > 275 else 0
+        raise RuntimeError("技能页按键未发送")
 
 
 def title_strip(frame, line):
@@ -89,37 +72,54 @@ def same_name(a, b):
     return similarity(a[:, :215], b[:, :215])
 
 
-def ring_score(frame, x, y, right=False):
+def ring_score(frame, x, y, right=False, *, basic=False):
     """在小范围内匹配光圈形状，兼容发光强度变化和几像素的偏移。"""
     ring = template("ring")
+    if basic:
+        # 普攻按钮高约 70 像素，技能行高约 100 像素，两者的光圈曲率不同。
+        ring = cv2.resize(ring, (20, 42))
+        area = frame[y - 30 : y + 30, x - 20 : x + 20]
+    else:
+        area = frame[y - 40 : y + 40, x - 24 : x + 24]
     if right:
         ring = cv2.flip(ring, 1)
-    area = frame[y - 40 : y + 40, x - 24 : x + 24]
     return float(cv2.matchTemplate(area, ring, cv2.TM_CCOEFF_NORMED).max())
 
 
 FORM_FOCUS = -1
+LIMITER_FOCUS = -2
+PANEL_CONTROLS = {FORM_FOCUS: "形态按钮", LIMITER_FOCUS: "伤害限制器"}
 
 
 def scan_focus(frame):
-    # 形态按钮选中时底栏隐藏「选择技能」，取消右移。只识别焦点，
-    # 不点击形态按钮，也不把它当作第一项技能。
+    # 形态与限制器共用底栏布局，须确认实际按钮才可跳过。
     header, cancel, x = panel_scores(frame)
-    if header > 0.72 and cancel > 0.8 and min(abs(x - (base + 122)) for base in (491, 685)) <= 12:
-        if change_visible(frame) or ghost_point(frame) is not None:
+    if panel_confirmed(header, cancel, x) and any(abs(x - pos) <= 12 for pos in CONTROL_CANCEL_X):
+        if limiter_focused(frame):
+            return LIMITER_FOCUS
+        if change_visible(frame) or ghost_turns(frame) == 0:
             return FORM_FOCUS
-    # 普攻和技能均有弧形光圈。光圈可能被技能切换图标遮住。
-    default = max(ring_score(frame, 58, 432), ring_score(frame, 257, 432, True))
-    count, offset = skill_layout(frame)
+    # 两侧任一弧线都可定位。只比较形状，避免天空、建筑等亮背景被算作高亮。
     scores = [
-        ring_score(frame, x, y + offset, True)
-        for x, y in ((1237, 196), (1215, 320), (1192, 443))[:count]
+        max(
+            ring_score(frame, 58, 432, basic=True),
+            ring_score(frame, 257, 432, right=True, basic=True),
+        )
     ]
-    if default >= 0.56 and max(scores) < 0.65:
-        return 0
-    if max(scores) >= 0.65:
-        return 1 + int(np.argmax(scores))
-    return selected_line(frame) or None
+    count, offset = skill_layout(frame)
+    for left, right, y in ((414, 1237, 196), (393, 1215, 320), (372, 1192, 443))[:count]:
+        scores.append(
+            max(
+                ring_score(frame, left, y + offset),
+                ring_score(frame, right, y + offset, right=True),
+            )
+        )
+    best = max(scores)
+    if scores[0] < 0.65 and kishin_focus(frame):
+        return FORM_FOCUS
+    if best < 0.65 or best - sorted(scores)[-2] < 0.08:
+        return None
+    return scores.index(best)
 
 
 def title_matches(frame, line, reference, old_line):
@@ -152,22 +152,39 @@ def default_restored(first, before, frame):
     return False
 
 
+def default_ring_transition(before, frame):
+    """同一页从末行回到默认行动。亮色立绘可能使光圈的绝对分数偏低。"""
+    if scan_focus(before) != 3:
+        return False
+    bottom = (1192, 443 + skill_offset(before), True)
+    if ring_score(before, *bottom) - ring_score(frame, *bottom) < 0.30:
+        return False
+    # 通常攻击、指挥行动等共用按钮。两侧都须新出现光圈，排除单侧特效。
+    return all(
+        ring_score(frame, x, 432, right) - ring_score(before, x, 432, right) >= 0.20
+        for x, right in ((58, False), (257, True))
+    )
+
+
 def scan_step(first, before, frame, count, focus):
-    """返回可见行或 FORM_FOCUS，0 表示默认行动，None 表示继续观测。"""
-    if focus == FORM_FOCUS:
-        return FORM_FOCUS if not count and same_page(first, frame) else None
+    """正数为可见行，负数为独立按钮，0 为默认行动，None 表示继续观测。"""
+    if focus in PANEL_CONTROLS:
+        return focus if not count and same_page(first, frame) else None
     if count >= 3 and all(title_matches(frame, k, before, k + 1) for k in (1, 2)):
         # 右侧光圈被遮挡时，用连续两项上移和底部新标题确认前进一项。
         if not title_matches(frame, 3, before, 3) and focus in (3, None):
             return 3
         return None
-    if count and focus in (0, None):
+    if count >= skill_layout(first)[0] and focus in (0, None):
         at_top = same_page(frame, first)
         if count > 3 and at_top and not same_page(before, first):
             return 0
-        if (at_top or same_page(frame, before)) and (
+        unchanged = same_page(frame, before)
+        if (at_top or unchanged) and (
             focus == 0 or default_restored(first, before, frame)
         ):
+            return 0
+        if count >= 3 and unchanged and default_ring_transition(before, frame):
             return 0
     if count < 3 and same_page(frame, before):
         if focus == count + 1:
@@ -304,17 +321,19 @@ def scan(
             raise RuntimeError(f"{base} 技能属性未确认复原")
         log(f"{base} 双形态已采集并复原，名称相似度 {diff:.2f}")
 
-    def advance(n, ref, first, count, *, after_form=False):
+    def advance(n, ref, first, count, *, after_control=None):
         before = wait_panel(n, ref)
-        previous = FORM_FOCUS if after_form else min(count, 3)
-        if after_form and (scan_focus(before) != FORM_FOCUS or not same_page(first, before)):
-            raise RuntimeError(f"第 {n} 位形态按钮焦点已变化，未继续翻页")
+        previous = after_control if after_control is not None else min(count, 3)
+        if after_control is not None and (
+            scan_focus(before) != after_control or not same_page(first, before)
+        ):
+            raise RuntimeError(f"第 {n} 位{PANEL_CONTROLS[after_control]}焦点已变化，未继续翻页")
         for attempt in range(2):
-            arrow(False)
+            skill_key(False)
             try:
                 sleep(0.065)
             finally:
-                arrow(True)
+                skill_key(True)
             end = monotonic() + 2.6
             sleep(0.38)
             last, last_line = None, None
@@ -323,7 +342,7 @@ def scan(
                 pic = wait_panel(n, ref)
                 focus = scan_focus(pic)
                 line = scan_step(first, before, pic, count, focus)
-                if after_form and line == FORM_FOCUS:
+                if after_control is not None and line == after_control:
                     line = None
                 if (
                     line in (1, 2, 3)
@@ -366,7 +385,15 @@ def scan(
         first = wait_panel(n, ref)
         count, _ = skill_layout(first)
         if count == 3 and scan_focus(first) not in (0, None):
-            raise RuntimeError("未从默认行动开始")
+            # 刚打开时可能仍在播放选中动画。保持同一角色且确认回到普攻才继续。
+            sleep(0.15)
+            first = wait_panel(n, ref)
+            focus = scan_focus(first)
+            if focus != 0 or not same_page(first, ref):
+                base = f"scan{n}_initial_focus_failed"
+                save(first, base)
+                log(f"第 {n} 位 · 初始焦点 {focus} · 截图 {source / (base + '.png')}")
+                raise RuntimeError(f"第 {n} 位角色未从默认行动开始，请回到战斗指令页后重试")
         save(first[410:454, 92:225], f"scan{n}_default")
         if count < 3:
             # 一、二项列表已完整显示，无需用方向键循环回普攻。
@@ -386,9 +413,13 @@ def scan(
         deadline = monotonic() + 60
         while monotonic() < deadline:
             pic, line = advance(n, ref, first, j)
-            if line == FORM_FOCUS:
-                log(f"第 {n} 位 · 方向键选中形态按钮，跳过该按钮继续读取技能")
-                pic, line = advance(n, ref, first, j, after_form=True)
+            skipped = set()
+            while line in PANEL_CONTROLS:
+                if line in skipped:
+                    raise RuntimeError(f"第 {n} 位重复选中{PANEL_CONTROLS[line]}，已停止翻页")
+                skipped.add(line)
+                log(f"第 {n} 位 · 方向键选中{PANEL_CONTROLS[line]}，跳过该按钮继续读取技能")
+                pic, line = advance(n, ref, first, j, after_control=line)
             if line == 0:
                 log(f"角色 {n} 自上而下共 {j} 项，回到默认行动")
                 return j

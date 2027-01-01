@@ -9,11 +9,23 @@ from .catalog import ROOT
 
 from .feedback import ClickAttempts, Loading
 from .orb_page import valid_page
-from .settings import MAX_MULTIPLIER, SPIRAL_SUPPLIES
+from .settings import ENERGY_RETREAT, ENERGY_STOP, MAX_MULTIPLIER, SPIRAL_SUPPLIES
 from .spiral_combat import Combat
 from .spiral_rewards import identify, popup
-from .spiral_cards import catalog, preferred_card, discard_slot, ranks, superior
-from .spiral_field_screen import ACTIVE_X, CENTERS, REFRESH_X, SUPPLY_Y, read_scene
+from .spiral_cards import catalog, crystal_delta, preferred_card, discard_slot, ranks, superior
+from .spiral_field_screen import (
+    ACTIVE_X, CENTERS, REFRESH_X, SUPPLY_Y, battle_settlement, read_scene,
+)
+
+
+# 操作名、点击位置、点击前须再次匹配的文字区域。战斗奖励页无“继续”文字。
+SETTLEMENT_STEPS = {
+    "factor": ("领取战斗因子", (640, 451), (540, 338, 860, 382)),
+    "crystal": ("领取开眼碎晶", (640, 451), (540, 338, 860, 382)),
+    "battle_reward": ("确认战斗奖励", (640, 450), (83, 128, 232, 165)),
+    "crystal_summary": ("关闭有色结晶持有情况", (1078, 90), (530, 70, 750, 111)),
+    "energy_empty": ("确认能量用尽", (640, 553), (550, 318, 730, 363)),
+}
 
 
 def frames(driver, combat=None):
@@ -199,7 +211,13 @@ class Pickup:
                     + ("卡片已变化" if current and current != old else "未见 ×1")
                 )
             self.pending = None
-        covered = {
+        if full is None:
+            full = len(active) == 4
+        redundant = {
+            c for c in scene.cards if full and c is not None
+            and any((delta := crystal_delta(c, old)) is not None and delta <= 0 for old in active)
+        }
+        covered = redundant | {
             c
             for c in scene.cards
             if c is not None and any(superior(old, c) for old in active)
@@ -213,7 +231,9 @@ class Pickup:
                 or (key in levels and key not in covered)
             ):
                 continue
-            why = "已有上位卡" if key in covered else "未设优先级"
+            why = "同色结晶加成不提高" if key in redundant else (
+                "已有上位卡" if key in covered else "未设优先级"
+            )
             if send(f"刷新第 {i + 1} 张卡 · {why}", (REFRESH_X[i], 156)):
                 self.final_cards = None
                 self.stability_budget = False
@@ -235,13 +255,11 @@ class Pickup:
             self.wait_reason = "等待刷新后三张卡稳定"
             return
         # 只在三张全部读清、已刷新并稳定后放弃本次获取，不触碰已有的四张。
-        if full is None:
-            full = len(active) == 4
-        if full and not missing and not any(c in levels for c in known):
+        if full and not missing and not any(c in levels and c not in redundant for c in known):
             if any(scene.refresh):
                 self.wait_reason = "满卡时仍有可刷新项，等待核实"
                 return
-            if send("已发动四张且无优先卡，弃置本次三选一", (1175, 67)):
+            if send("已发动四张且无可用优先卡，弃置本次三选一", (1175, 67)):
                 self.abandoned = True
             return
         candidates = [c for c in known if c not in covered]
@@ -254,7 +272,7 @@ class Pickup:
             self.selected = chosen
             self.wait_reason = "选卡后未进入确认页"
 
-    def confirm(self, scene, send):
+    def confirm(self, scene, send, *, priority=(), reserve_single_use=True):
         card = catalog().get(scene.cards[0])
         if card is None:
             return
@@ -271,9 +289,11 @@ class Pickup:
                 self.confirm_sent = True
                 self.activation_requested = True
             return
+        # 关闭强制储备只放行优先列表中的一次性卡。弃置页退回时仍须储备。
+        reserve_once = card.single_use and (reserve_single_use or card.id not in ranks(priority))
         action, point = (
             ("储备", (360, 454))
-            if self.reserve or card.single_use
+            if self.reserve or reserve_once
             else ("发动", (910, 454))
         )
         if send(f"{action} · #{card.number:03} {card.effect}", point):
@@ -304,7 +324,11 @@ class Pickup:
         old = scene.cards[slot]
         number = catalog()[old].number
         reason = "末位优先级"
-        if superior(self.selected, old):
+        if crystal_delta(self.selected, old) is not None:
+            reason = "升级同色结晶掉落率"
+        elif any((crystal_delta(key, old) or 0) > 0 for key in scene.cards):
+            reason = "已有更强的同色结晶掉落卡"
+        elif superior(self.selected, old):
             reason = "新卡的下位"
         elif any(superior(key, old) for key in scene.cards):
             reason = "已有上位卡"
@@ -327,6 +351,8 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
     track_active = auto_cards and cfg.spiral_order.enabled and bool(cfg.spiral_order.rules)
     if auto_cards:
         driver.log("跑图 FULL · 由游戏自动选择增益卡，跳过优先级与刷新")
+    elif not cfg.spiral_reserve_single_use:
+        driver.log("一次性增益卡强制储备已关闭 · 命中优先列表时按普通卡处理")
     combat = None if once else combat or Combat(driver, skills)
     limit = 5 if cfg.spiral_multiplier == MAX_MULTIPLIER else int(cfg.spiral_multiplier)
     pickup = Pickup()
@@ -342,6 +368,7 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
     auto_verified = False
     auto_batch = False
     auto_drops = 0
+    energy_action = None
     error = "未识别到梦幻螺旋局内画面"
     deadline = control.elapsed() + cfg.timeout
 
@@ -359,6 +386,21 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
             driver.log("游戏画面已变化，跳过旧点击 · " + label)
             return False
         return send(label, point, delay)
+
+    def reward_send(label, point):
+        nonlocal last_action, reward_seen, reward_misses
+        if not guarded_send(label, point, 0):
+            return False
+        # 相同物品或天赋可能连续掉落。利用两页间的退场动画区分新页面和原页卡住，
+        # 两次查看均已离开原页才重置重试次数。之后仍须重新 OCR 才能点击。
+        control.wait(0.22)
+        gone = not still_visible(driver, version, frame, guard)
+        control.wait(0.25)
+        if gone and not still_visible(driver, version, frame, guard) and version == control.version:
+            last_action = reward_seen = None
+            reward_misses = 0
+        control.wait(0.2)
+        return True
 
     def send(label, point, delay=0.65):
         nonlocal last_action, attempts
@@ -391,10 +433,48 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
             raise RuntimeError(error)
         if screen is None:
             continue
+        settlement = battle_settlement(screen.words) if combat else None
+        if settlement:
+            reward_seen = None
+            reward_misses = 0
+            label, point, guard = SETTLEMENT_STEPS[settlement]
+            error = f"等待{label}超时"
+            if settlement != last_kind:
+                # 正常 AUTO 会自行跳过短暂奖励页。等待动画后必须再次确认画面。
+                last_kind, last_action = settlement, None
+                extend()
+                if settlement != "energy_empty":
+                    control.wait(1.0)
+                    continue
+            if settlement in ("factor", "crystal"):
+                reward_send(label, point)
+                continue
+            if guarded_send(label, point, 0.9) and settlement == "energy_empty":
+                energy_action = (
+                    cfg.spiral_energy_after if combat.boss_seen else cfg.spiral_energy_before
+                )
+                combat.route_verified = False
+                auto_verified = False
+                combat.reset_route_request()
+                stage = "BOSS 后" if combat.boss_seen else "BOSS 前"
+                driver.log(f"能量用尽 · {stage} · {energy_action}，等待返回地图")
+            continue
         reward = popup(screen.words)
         if reward:
+            if combat:
+                combat.field_seen("潜能提示")
             unique, duplicate = reward
-            guard = (870, 135, 1080, 182) if unique else (526, 201, 750, 239)
+            if unique:
+                point, guard = (1065, 660), (870, 135, 1080, 182)
+            elif duplicate:
+                # 与普通天赋共用标题，改用转化说明复核，避免点到下一页。
+                point, guard = (640, 644), (448, 575, 832, 617)
+            else:
+                point, guard = (640, 600), (526, 201, 750, 239)
+            if last_kind != "talent":
+                last_kind = "talent"
+                extend()
+            error = "等待潜能提示关闭超时"
             gain = None
             if journal and journal.members and (unique or not duplicate):
                 try:
@@ -416,26 +496,75 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
                     except ValueError as exc:
                         driver.log(f"潜能跳过记录 · {exc}")
                 elif not unique and duplicate:
-                    driver.log("普通潜能重复，忽略")
+                    driver.log("普通潜能重复，已转为道具，不计入新天赋")
                 elif not journal or not journal.members:
                     driver.log("未扫描编队，跳过潜能记录")
                 reward_seen = event
                 last_action = None
-            error = "等待潜能提示关闭超时"
-            if guarded_send("确认潜能提示", (1065, 660) if unique else (640, 600)) and once:
+            if reward_send("确认潜能提示", point) and once:
                 return "已处理潜能提示"
             continue
-        scene = read_scene(frame, screen, auto_cards=True, track_active=track_active) if auto_cards else read_scene(frame, screen)
+        swap = combat.boss_swap if combat else None
+        scene = read_scene(frame, screen, auto_cards=auto_cards and not swap, track_active=track_active)
         if scene.kind != "unknown":
             reward_seen = None
             reward_misses = 0
+        elif last_kind in SETTLEMENT_STEPS or last_kind == "talent":
+            # 仅有标题不足以发送点击，也不能继续报告上一页的操作超时。
+            if any("潜在天赋" in t and score >= 0.7 and 130 <= y <= 245
+                   for t, (_, y), score in screen.words):
+                error = "检测到潜在天赋，未能确认奖励内容或继续提示，已停止"
+            else:
+                error = "战斗结算中未能识别下一页，请核对当前游戏画面"
         control.wait()
         if control.version != version:
+            continue
+        if energy_action and scene.kind == "field":
+            combat.returned_to_field()
+            error = "能量用尽后未能确认地图的跑图状态"
+            if energy_action in (ENERGY_STOP, ENERGY_RETREAT):
+                if scene.auto in ("on", "menu"):
+                    guard = (404, 40, 518, 71)
+                    guarded_send("能量用尽后暂停跑图", (464, 55))
+                    continue
+                if scene.auto != "off":
+                    continue
+                if energy_action == ENERGY_STOP:
+                    return "能量用尽，已停在地图，未撤退"
+                if not handle_scene:
+                    from .spiral_entry import retreat
+
+                    retreat(driver)
+                    return "能量用尽，已撤退结算"
+                # 一键循环复用原有撤退流程，确认回到选层页后才推进局数。
+                combat.early_retreat = True
+            energy_action = None
+            last_action = None
+            extend()
+        if swap:
+            # 先于 Trip.handle 和道中辅助接管，避免在核对储备时重新开跑。
+            if swap.handle(scene, frame, screen, version):
+                combat.boss_swap = None
+                auto_verified = False
+                combat.reset_route_request()
+                combat.mode_selected = False
+                reset_pickup()
+            extend()
             continue
         if pickup.new_offer(scene, last_kind):
             reset_pickup()
             driver.log("连续拾取 · 重新判断三张增益卡")
         if combat:
+            # 先移除上一战消耗的一次性卡，再登记本次新发动的卡。
+            # 必须早于跑图 AUTO 的二次核对，核对期间可能已经进入下一战。
+            if scene.kind in ("cards", "auto_cards", "confirm", "replace", "banner"):
+                combat.field_seen("增益卡界面")
+            elif scene.kind == "accessory":
+                combat.field_seen("饰品提示")
+            elif scene.kind == "field":
+                combat.field_seen("跑图界面")
+            elif scene.kind == "unknown":
+                combat.remember_unknown(frame)
             if not auto_cards or track_active:
                 combat.cards.observe(scene, pickup)
             if any(
@@ -475,6 +604,7 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
             for row in (274, 460)
         ):
             if not once:
+                combat.field_seen("岔路")
                 guard = (545, 250, 915, 301)
                 guarded_send("岔路 · 第一项", (725, 274))
             continue
@@ -555,7 +685,10 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
         elif scene.kind == "confirm":
             error = "无法核对卡片效果，请手动选择储备或发动"
             guard = (822, 426, 941, 479)
-            pickup.confirm(scene, guarded_send)
+            pickup.confirm(
+                scene, guarded_send, priority=cfg.spiral_card_priority,
+                reserve_single_use=cfg.spiral_reserve_single_use,
+            )
             if pickup.confirm_sent:
                 error = "已确认卡片，等待游戏切换画面超时，未重复点击"
         elif scene.kind == "replace":
@@ -576,9 +709,6 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
             if guarded_send(f"关闭第 {pickup.drops + 1} 件饰品提示", (640, 502)):
                 pickup.drops += 1
         elif scene.kind == "field":
-            if combat:
-                combat.armed = True
-                combat.returned_to_field()
             if pickup.reward_seen:
                 result = (
                     f"已关闭 {pickup.drops} 件饰品提示"

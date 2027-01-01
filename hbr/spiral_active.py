@@ -49,6 +49,13 @@ class ActiveCards:
         self.pending = None
         self.last_banner = None
         self.previous = None
+        self.inventory_verified = False
+
+    def from_inventory(self, keys, titles):
+        """换卡后以列表效果为准。恢复跑图时左侧卡名会暂时隐藏。"""
+        self.entries = [(k, t) for k, t in zip(keys, titles) if k or t]
+        self.previous = self.pending = self.last_banner = None
+        self.inventory_verified = True
 
     @property
     def full(self):
@@ -60,6 +67,7 @@ class ActiveCards:
         return {i for i, _ in self.entries if i is not None}
 
     def after_battle(self):
+        self.inventory_verified = False
         self.entries = [
             (i, t) for i, t in self.entries if i is None or not catalog()[i].single_use
         ]
@@ -76,6 +84,10 @@ class ActiveCards:
         self.entries.append((key, title))
 
     def observe(self, scene, pickup):
+        if self.inventory_verified and scene.kind == "field":
+            return
+        if scene.kind in ("cards", "confirm", "replace", "banner"):
+            self.inventory_verified = False
         if scene.kind == "replace" and None not in scene.cards:
             self.entries = list(zip(scene.cards, scene.titles or ("",) * 4))
         if scene.kind == "confirm" and scene.cards[0]:

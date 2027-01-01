@@ -167,11 +167,87 @@ def preferred_card(priority, available):
     return None
 
 
+def is_drop(key):
+    card = catalog().get(key)
+    return card is not None and card.category in ("有色结晶掉落", "潜能因子掉落")
+
+
+def boss_swap(priority, active, reserve):
+    """返回要发动的储备卡下标及被替换的槽位。未知卡始终保留。"""
+    cards = catalog()
+    levels = ranks(priority)
+    drops = [n for n, key in enumerate(active) if is_drop(key)]
+    if not drops:
+        return None
+    candidates = [
+        key for key in reserve
+        if key in cards and cards[key].category == "战斗被动"
+        and not cards[key].immediate
+        and not (key in active and "不可重复" in cards[key].effect)
+    ]
+    if not candidates:
+        return None
+    # 只在战斗卡内部比较原有优先级，未设置的卡排在最后。
+    chosen = preferred_card(priority, candidates) or candidates[0]
+    slot = weaker_crystal_slot(levels, active, chosen)
+    if slot is None:
+        slot = max(drops, key=lambda i: (levels.get(active[i], len(priority) + 1), i))
+    return reserve.index(chosen), slot
+
+
+@lru_cache(maxsize=256)
+def crystal_bonus(key):
+    """同一稀有度可有不同增幅，按单色卡的效果文字分档。"""
+    card = catalog()[key]
+    if card.category != "有色结晶掉落":
+        return None
+    match = re.search(r"有色结晶\(([红蓝青黄灰紫])\)掉落率(中幅|大幅|特大)提升", folded(card.effect))
+    if not match:  # #090 全色卡可独立生效
+        return None
+    color = "蓝" if match[1] == "青" else match[1]
+    return color, ("中幅", "大幅", "特大").index(match[2])
+
+
+def crystal_delta(incoming, old):
+    """仅同色单色卡互斥。返回新卡相对旧卡提升的档数。"""
+    new = crystal_bonus(incoming)
+    if new:
+        current = crystal_bonus(old)
+        if current and current[0] == new[0]:
+            return new[1] - current[1]
+    return None
+
+
+def weaker_crystal_slot(levels, active, incoming):
+    """仅本次满卡替换时让被同色强卡覆盖的槽位让位，不改用户优先列表。"""
+    if incoming not in levels or len(active) != 4 or any(k not in catalog() for k in active):
+        return None
+    weaker = [
+        slot for slot, old in enumerate(active)
+        if any((crystal_delta(other, old) or 0) > 0 for other in active)
+    ]
+    # 多组同色卡同时重复时，先弃原优先级较低的弱卡。
+    return max(weaker, key=lambda i: (levels.get(active[i], len(levels) + 1), i), default=None)
+
+
 def discard_slot(priority, active, incoming):
-    """先比较用户等级，末位并列时优先换掉新卡的下位，其次是已被覆盖的卡。"""
+    """满卡先核对同色结晶，其余按优先级和上、下位关系选择。"""
     if len(active) != 4 or any(i not in catalog() for i in (*active, incoming)):
         raise ValueError("无法确认新卡或四张已发动卡，请手动处理")
     order = ranks(priority)
+    same_color = [
+        (delta, slot) for slot, old in enumerate(active)
+        if (delta := crystal_delta(incoming, old)) is not None
+    ]
+    if same_color:
+        # 已有同档或更强卡时不能用新卡挤掉其他卡。只为优先列表中的新卡升级。
+        if incoming not in order or min(same_color)[0] <= 0:
+            return None
+        return max(same_color)[1]
+
+    covered = weaker_crystal_slot(order, active, incoming)
+    if covered is not None:
+        return covered
 
     def rank(i):
         return order.get(i, len(priority) + 1)

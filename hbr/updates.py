@@ -1,4 +1,4 @@
-"""只读检查 GitHub 的最新正式版本。远程文本仅供展示。"""
+"""检查 GitHub 的最新正式版本。远程公告正文仅供展示。"""
 
 from dataclasses import dataclass
 import json
@@ -84,6 +84,8 @@ def _read(url):
     )
     try:
         with urlopen(request, timeout=8) as response:
+            if response.geturl() != url:
+                raise ValueError("更新信息地址发生变化，请稍后重试。")
             raw = response.read(LIMIT + 1)
     except HTTPError as exc:
         if exc.code == 404:

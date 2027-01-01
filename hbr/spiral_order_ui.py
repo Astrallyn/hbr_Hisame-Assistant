@@ -133,9 +133,9 @@ class QueuePane:
         key = self.keys[self.kind.current()]
         self.group = "rules" if self.rules else key
         self.scope = key if self.rules else ("boss" if key == "boss" else "mob")
-        self.records = axis_store.listing(axis_store.library(self.scope))
+        self.records = axis_store.available(self.scope, dual=False)
         before = self.axes.get()
-        names = [r[1] for r in self.records]
+        names = [axis_store.record_name(r, self.scope) for r in self.records]
         self.axes["values"] = names
         self.axes.set(
             before
@@ -295,26 +295,27 @@ class OrderEditor:
 
     def refresh_special(self, key):
         box = self.special_boxes[key]
-        folder = axis_store.library("boss" if key == "dual" else "mob")
-        docs = []
-        for record in axis_store.listing(folder):
+        scope = "boss" if key == "dual" else "mob"
+        current = self.plan.special.get(key)
+        fallback = "沿用 BOSS 设置" if key == "dual" else "沿用小怪设置"
+        choices, docs = [fallback], [None]
+        selected = 0
+        for record in axis_store.available(scope, dual=key == "dual"):
             try:
                 doc = load_record(record)
-                if bool(doc.get("dual")) == (key == "dual"):
-                    docs.append(doc)
             except (OSError, KeyError, ValueError, TypeError):
                 continue
-        current = self.plan.special.get(key)
-        snapshot = current and current not in docs
-        if snapshot:
-            docs.insert(0, current)
-        box.docs = [None, *docs]
-        fallback = "沿用 BOSS 设置" if key == "dual" else "沿用小怪设置"
-        choices = [d["name"] for d in docs]
-        if snapshot:
-            choices[0] += "（已保存副本）"
-        box["values"] = [fallback, *choices]
-        box.current(box.docs.index(current))
+            if not selected and axis_store.same_revision(doc, current, self.app.data["skills"]):
+                selected = len(docs)
+            docs.append(doc)
+            choices.append(axis_store.record_name(record, scope))
+        if current and not selected:
+            docs.insert(1, current)
+            choices.insert(1, current["name"] + "（已保存副本）")
+            selected = 1
+        box.docs = docs
+        box["values"] = choices
+        box.current(selected)
 
     def choose_special(self, key):
         box = self.special_boxes[key]

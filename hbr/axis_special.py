@@ -1,5 +1,7 @@
 """不占用行动的战斗按钮，坐标基于 1280 × 720 游戏客户区。"""
 
+import re
+
 import cv2
 
 from .vision import canonical, recognize, recognize_line
@@ -17,6 +19,18 @@ def limiter_offset(frame):
         return 0
     dot = cv2.inRange(frame[144:161, 460:477], (221, 221, 221), (255, 255, 255))
     return 35 if cv2.countNonZero(dot) >= 105 else 0
+
+
+def limiter_focused(frame):
+    """方向键选中限制器时，上下两条长边同时发粉光。ON/OFF 保持原值。"""
+    if not limiter_offset(frame):
+        return False
+    for y in (137, 169):
+        border = frame[y - 5:y + 6, 1018:1210]
+        pink = cv2.inRange(border, (160, 0, 210), (255, 192, 255))
+        if pink.mean(axis=1).max() < 160:
+            return False
+    return True
 
 
 def skill_layout(frame):
@@ -84,18 +98,34 @@ def change_visible(frame):
     return text == "change" and score >= 0.92
 
 
-def form_point(frame, person):
-    if not is_tezuka(person):
-        return CHANGE_POINT if change_visible(frame) else None
-    # 鬼神化是单向发动。每行重新找按钮，不用头像或上次发动时间推断。
-    return ghost_point(frame)
+def ghost_turns(frame):
+    """0 表示显示鬼神化按钮，正数为剩余回合。未知状态不能当成可发动。"""
+    def parse(text, score):
+        if score < 0.90:
+            return None
+        if text == "鬼神化":
+            return 0
+        match = re.fullmatch(r"剩余([1-9][0-9]?)回合", text)
+        return int(match[1]) if match else None
 
-
-def ghost_point(frame):
+    state = parse(*recognize_line(frame[39:77, 585:705]))
+    if state is not None:
+        return state
     for word, (x, y), score in recognize(frame[12:104, 470:778]):
-        if canonical(word) == "鬼神化" and score >= 0.90 and 18 <= y <= 75:
-            return 470 + x, 12 + y
+        if 120 <= x <= 235 and 18 <= y <= 75:
+            state = parse(canonical(word), score)
+            if state is not None:
+                return state
     return None
+
+
+def form_point(frame, person):
+    if is_tezuka(person):
+        # 读队可识别灰色按钮，但执行时必须同时确认文字已亮起。
+        x, y = CHANGE_POINT
+        bright = (frame[y - 17:y + 17, x - 50:x + 50].min(axis=2) > 200).sum()
+        return CHANGE_POINT if bright > 100 and ghost_turns(frame) == 0 else None
+    return CHANGE_POINT if change_visible(frame) else None
 
 
 def change_preview(frame):

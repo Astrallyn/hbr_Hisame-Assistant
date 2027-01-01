@@ -10,7 +10,7 @@ from copy import deepcopy
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 
-from . import APP_ICON, APP_ID, APP_NAME, APP_VERSION
+from . import APP_ICON, APP_ID, APP_NAME, APP_VERSION, RELEASE_REPO
 from .preferences import Preferences
 from .appearance import Checkbutton, Text
 from .ui_kit import (
@@ -50,7 +50,7 @@ from .settings import (
     INPUT_MODES,
     INPUT_NOTES,
 )
-from .window import Hotkeys, windows, dpi_aware
+from .window import Hotkeys, windows, dpi_aware, find_window, size_of, size_text, SIZE_HINT
 from .extensions import build_hooks
 from .runner import Control, Stopped, run
 from .shutdown import ShutdownPanel, GRACE_SECONDS
@@ -90,7 +90,10 @@ class App:
         self.vars = {
             k: tk.StringVar(value=str(v))
             for k, v in asdict(self.cfg).items()
-            if k not in ("axis", "axis_doc", "spiral_card_priority", "spiral_combat", "spiral_order", "spiral_route", "spiral_fallback_items")
+            if k not in (
+                "axis", "axis_doc", "spiral_card_priority", "spiral_combat", "spiral_order",
+                "spiral_route", "spiral_fallback_items", "spiral_boss_swap", "spiral_reserve_single_use",
+            )
         }
         self.spiral_priority = list(self.cfg.spiral_card_priority)
         self.status = tk.StringVar(value="待命")
@@ -179,8 +182,10 @@ class App:
             "spiral_item",
             "spiral_multiplier",
             "spiral_start_floor",
+            "spiral_mob_auto",
         ):
             self.vars[k].trace_add("write", lambda *_: self.update_summary())
+        self.combat.boss_swap.trace_add("write", lambda *_: self.spiral_page.refresh())
 
     def dashboard(self, page):
         page.columnconfigure(0, weight=55, uniform="cards")
@@ -349,12 +354,24 @@ class App:
         )
 
     def refresh_windows(self, notify=True):
-        names = [t for _, t in windows()]
+        matches = windows()
+        names = [t for _, t in matches]
         self.title_input["values"] = names
         if hasattr(self, "spiral_page"):
             self.spiral_page.window["values"] = names
         if notify:
-            self.log(f"找到 {len(names)} 个符合尺寸的窗口，请从列表选择准确标题")
+            title = self.vars["title"].get().strip()
+            if title and names.count(title) != 1:
+                try:
+                    find_window(title)
+                except RuntimeError as exc:
+                    self.log(str(exc))
+                    return
+            sizes = "、".join(size_text(size_of(h)) for h, _ in matches)
+            if sizes:
+                self.log(f"找到 {len(names)} 个符合尺寸的窗口 · 客户区 {sizes}，请选择准确标题")
+            else:
+                self.log(f"未找到符合尺寸的窗口，客户区需要 {SIZE_HINT}")
 
     def update_summary(self):
         self.combat.refresh()
@@ -437,6 +454,8 @@ class App:
         )
 
     def show(self, index):
+        if index == 1:
+            self.axis.populate()
         if index == self.spiral_index:
             self.spiral_page.overview()
         if index in (0, self.spiral_index):
@@ -526,6 +545,8 @@ class App:
             axis_doc=active,
             spiral_card_priority=deepcopy(self.spiral_priority),
             spiral_combat=self.combat.spiral_profiles(),
+            spiral_boss_swap=self.combat.boss_swap.get(),
+            spiral_reserve_single_use=self.spiral_page.reserve_single_use.get(),
             spiral_order=deepcopy(self.spiral_page.battles.order.plan),
             spiral_route=self.spiral_page.route_snapshot(values["mode"] == SPIRAL),
             spiral_fallback_items=list(self.spiral_page.fallback_items),
@@ -624,7 +645,7 @@ class App:
                 desc = "处理当前拾取、增益卡和饰品提示。请核对奖励倍率。"
                 if action == "assist":
                     desc = f"{cfg.combat_description}\n请从设置的起始层入场后开启辅助。跑图已开时会重新选择模式。"
-                    desc += f"\nBOSS 前补给 · {cfg.spiral_supply}\nNORMAL 按优先级选卡和替换，FULL 由游戏选卡。停止辅助不会关闭游戏 AUTO。"
+                    desc += f"\nBOSS 前补给 · {cfg.supply_description}\n{cfg.energy_description}\n跑图 NORMAL 按优先级选卡和替换，FULL 由游戏选卡。停止辅助不会关闭游戏 AUTO。"
                     desc += "\n根据换层画面识别 55F 起每 5 层的 BOSS，请留意首次进战时 AUTO 的切换。"
             if not messagebox.askokcancel(
                 "梦幻螺旋实机操作",
@@ -1008,6 +1029,9 @@ class App:
             self.tick_job = self.root.after(75, self.tick)
 
     def close(self):
+        if self.updates and self.updates.updating:
+            self.updates.window.lift()
+            return
         if self.shutdown.pending:
             self.shutdown.cancel()
         for editor in self.editors:
@@ -1022,7 +1046,9 @@ class App:
 
 def main(extra_pages=()):
     import ctypes
+    from .update_install import startup_workspace, acknowledge
 
+    work = startup_workspace(ROOT) if RELEASE_REPO else None
     dpi_aware()
     # 让任务栏按助手分组，避免沿用 pythonw 的图标。
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
@@ -1040,9 +1066,14 @@ def main(extra_pages=()):
         App(root, extra_pages)
     except Exception as exc:
         logging.exception("启动失败")
+        if work:
+            root.destroy()
+            return
         messagebox.showerror(
             "启动失败", f"{exc}\n请检查 settings.json 和 data/catalog.json"
         )
         root.destroy()
         return
+    if work:
+        root.after_idle(acknowledge, root, work)
     root.mainloop()

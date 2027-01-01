@@ -14,17 +14,33 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - name: 校验版本并发布正式公告
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          source="repos/$GITHUB_REPOSITORY/contents"
-          gh api "$source/release.json?ref=$GITHUB_SHA" --jq .content | base64 -d > release.json
-          gh api "$source/hbr/__init__.py?ref=$GITHUB_SHA" --jq .content | base64 -d > version.py
           tag=$(jq -er '.tag_name' release.json)
           [[ "$tag" =~ ^v1\.[0-9]+\.[0-9]+$ ]]
-          tr -d '\r' < version.py | grep -Fx "APP_VERSION = \"${tag#v}\""
+          tr -d '\r' < hbr/__init__.py | grep -Fx "APP_VERSION = \"${tag#v}\""
           jq -er '.body' release.json > notes.md
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+          files=()
+          base=$(jq -r '.patch_from // empty' release.json)
+          if [[ -n "$base" ]]; then
+            [[ "$base" =~ ^v1\.[0-9]+\.[0-9]+$ ]]
+            git merge-base --is-ancestor "$base" "$GITHUB_SHA"
+            git diff --quiet "$base" "$GITHUB_SHA" -- requirements.txt launcher/windows-constraints.txt
+            paths=(hbr main.pyw 绯雨小助手.exe release.json README.md labels.json orbs.json data templates)
+            git diff --quiet --no-renames --diff-filter=D "$base" "$GITHUB_SHA" -- "${paths[@]}"
+            mapfile -d '' changed < <(git diff -z --name-only --no-renames "$base" "$GITHUB_SHA" -- "${paths[@]}")
+            (( ${#changed[@]} > 0 ))
+            patch="Hisame-Assistant-$base-to-$tag-patch.zip"
+            git archive --format=zip -o "$patch" "$GITHUB_SHA" -- "${changed[@]}"
+            unzip -t "$patch"
+            files+=("$patch")
+          fi
+          gh release create "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "$(jq -er '.name' release.json)" --notes-file notes.md --latest

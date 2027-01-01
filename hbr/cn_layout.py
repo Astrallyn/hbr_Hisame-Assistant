@@ -1,10 +1,16 @@
 """国服 PC 客户区 1280×720。按页面和区域消歧，所有坐标均相对于客户区。"""
 
 import re
-from .settings import ITEMS, ORBS, ORB_MAX_MULTIPLIER
+from .settings import ITEMS, MODES, ORBS, ORB_MAX_MULTIPLIER
 from .skirmish import detect as detect_skirmish
 
 MAX_BUTTON = (976, 512)
+
+
+def turn_digits(text):
+    """只容许 TURN 与数字之间多出一个短横线，保留完整的一到两位回合数。"""
+    match = re.fullmatch(r"turn-?([1-9][0-9]?)", text)
+    return match[1] if match else None
 
 
 def turn_from_crop(frame, read):
@@ -32,6 +38,8 @@ class ClientLayout:
         self.templates = templates
         self.frame = frame
         self.menu()
+        if self.cfg.mode == MODES[0] and "blocked" not in hits:
+            self.orb_notice(read)
         self.battle(read)
         if self.cfg.is_skirmish:
             return detect_skirmish(self)
@@ -99,11 +107,37 @@ class ClientLayout:
             # 动画尚未展开时挑战按钮和角色信息仍在移动，跳过这些帧。
             if self.one(cfg.orb, 120, 495, 360, 545) and self.one("推荐战力", 555, 240, 760, 320):
                 self.hits["orb_detail"] = (206, 524)
-        if self.one("INFORMATION", 450, 90, 800, 180) and self.one("取消", 320, 507, 600, 590):
-            if any("挑战" in w or "熟练度" in w for w, _ in self.words):
-                self.hits["challenge_notice"] = (640, 141)
         if self.one("队伍", 50, 10, 270, 75) and self.one("出击", 440, 610, 850, 700):
             self.hits["team_screen"] = (128, 37)
+
+    def orb_notice(self, read):
+        # 国服光球提示的标题实际为 INFOMATION，部分版本/识别结果带 R。
+        title = self.one("INFOMATION", 450, 90, 800, 180) or self.one(
+            "INFORMATION", 450, 90, 800, 180
+        )
+        if not title or not self.one("取消", 320, 507, 600, 590):
+            return
+        body = "".join(w for w, (x, y) in self.words if 260 <= x <= 1020 and 180 <= y < 490)
+        if "熟练度" not in body and "进行挑战" not in body:
+            return
+        self.hits["challenge_notice"] = title
+        if "ok" in self.templates:
+            return
+        # 全屏检测可能漏掉发光的 OK。只复查右侧按钮，不能用固定坐标代替识别。
+        point = self.hits.get("ok")
+        if point and 700 <= point[0] <= 900 and 515 <= point[1] <= 585:
+            return
+        self.hits.pop("ok", None)
+        if self.frame is None:
+            return
+        matches = [
+            (650 + x, 500 + y)
+            for text, (x, y), score in read(self.frame[500:602, 650:960])
+            if score >= 0.85 and self.norm(text) in ("ok", "确定")
+            and 50 <= x <= 250 and 15 <= y <= 85
+        ]
+        if len(matches) == 1:
+            self.hits["ok"] = matches[0]
 
     def resources(self):
         cfg = self.cfg
@@ -198,9 +232,9 @@ class ClientLayout:
             if key.startswith("turn_") and key not in self.templates:
                 self.hits.pop(key)
         turns = [
-            int(w[4:])
+            int(digits)
             for w, (x, y) in self.words
-            if 60 < x < 245 and 425 < y < 495 and re.fullmatch(r"turn[1-9]\d?", w)
+            if 60 < x < 245 and 425 < y < 495 and (digits := turn_digits(w))
         ]
         n = turns[0] if len(turns) == 1 else None
         if n is None and self.frame is not None:

@@ -5,6 +5,7 @@ from tkinter import StringVar, messagebox, ttk
 
 from . import axis_store
 from .axis_ui import AxisEditor, compact
+from .catalog import read_json
 from .spiral_order_ui import OrderEditor
 from .spiral_route_ui import RouteEditor, toggle
 from .spiral_cards import ranks
@@ -13,6 +14,7 @@ from .settings import (
     KEYS,
     SPIRAL,
     SPIRAL_BATTLES,
+    SPIRAL_AUTO_MODES,
     SPIRAL_FLOORS,
     SPIRAL_MULTIPLIERS,
     SpiralBattle,
@@ -32,6 +34,7 @@ class SpiralPage:
         parent.columnconfigure(1, weight=45, uniform="cards")
         parent.rowconfigure(0, weight=1)
         self.left = left = card(parent)
+        left.config(pady=px(6))
         left.grid(row=0, column=0, sticky="nsew", padx=(0, px(12)))
         heading = frame(left)
         heading.pack(fill="x")
@@ -56,7 +59,7 @@ class SpiralPage:
         self.input = control("input_mode", "输入方式", 0, 4, INPUT_MODES)
         self.input.bind("<<ComboboxSelected>>", lambda _: app.mode_change())
         items = frame(form)
-        items.grid(row=1, column=0, columnspan=2, sticky="ew", padx=px(5), pady=px(4))
+        items.grid(row=1, column=0, columnspan=2, sticky="ew", padx=px(5))
         label(items, "道具消耗顺序", 9, MUTED).pack(fill="x", pady=(0, px(3)))
         self.item_button = button(items, "", self.edit_items, "secondary")
         self.item_button.config(padx=px(3), pady=px(3))
@@ -66,26 +69,39 @@ class SpiralPage:
         control("spiral_start_floor", "开始层数", 1, 4, SPIRAL_FLOORS)
         self.cards = button(form, "选择优先增益卡", app.edit_spiral_cards, "secondary")
         self.cards.grid(
-            row=2, column=0, columnspan=3, sticky="ew", padx=px(5), pady=px(6)
+            row=2, column=0, columnspan=3, sticky="ew", padx=px(5)
         )
         button(form, "国服地图", app.show_spiral_maps, "secondary").grid(
-            row=2, column=3, columnspan=3, sticky="ew", padx=px(5), pady=px(6)
+            row=2, column=3, columnspan=3, sticky="ew", padx=px(5)
         )
-        control("timeout", "界面超时 / 秒", 3, 0)
-        control("battle_timeout", "战斗等待 / 秒", 3, 2)
+        reserve = frame(form)
+        reserve.grid(row=3, column=0, columnspan=6, sticky="ew", padx=px(5))
+        self.reserve_single_use, reserve_button = toggle(
+            reserve, "一次性增益卡强制储备", app.cfg.spiral_reserve_single_use
+        )
+        app.combat.actions.append(reserve_button)
+        label(reserve, "关闭后，命中优先列表的一次性卡按普通卡处理。", 9, MUTED).pack(
+            side="left", padx=(px(6), 0)
+        )
+        control("timeout", "界面超时 / 秒", 4, 0)
+        control("battle_timeout", "战斗等待 / 秒", 4, 2)
         repeats = frame(form)
-        repeats.grid(row=3, column=4, columnspan=2, sticky="ew", padx=px(5), pady=px(4))
+        repeats.grid(row=4, column=4, columnspan=2, sticky="ew", padx=px(5))
         label(repeats, "循环次数 · 常规", 9, MUTED).pack(fill="x", pady=(0, px(3)))
         self.repeat_var = StringVar(parent)
         self.repeat_input = ttk.Entry(repeats, textvariable=self.repeat_var, width=5, font=font())
         self.repeat_input.pack(side="left", fill="x", expand=True, padx=(0, px(4)))
         self.infinite, self.infinite_button = toggle(repeats, "无限循环", self.route.infinite)
-        control("start_key", "开始", 4, 0, KEYS)
-        control("pause_key", "暂停 / 继续", 4, 2, KEYS)
-        control("stop_key", "停止", 4, 4, KEYS)
+        control("start_key", "开始", 5, 0, KEYS)
+        control("pause_key", "暂停 / 继续", 5, 2, KEYS)
+        control("stop_key", "停止", 5, 4, KEYS)
+
+        # 保留最小窗口下的路线说明和操作按钮。
+        for widget in form.grid_slaves():
+            widget.grid_configure(pady=px(1))
 
         actions = frame(left)
-        actions.pack(side="bottom", fill="x", pady=(px(6), 0))
+        actions.pack(side="bottom", fill="x", pady=(px(3), 0))
         for i, (key, name) in enumerate(
             (("cycle", "一键循环"), ("enter", "进入选层页"), ("assist", "道中辅助"), ("pickup", "当前拾取"))
         ):
@@ -100,8 +116,8 @@ class SpiralPage:
             btn.grid(row=0, column=i, sticky="ew", padx=(px(4) if i else 0, 0))
             app.combat.actions.append(btn)
 
-        guide = frame(left, PALE, padx=px(10), pady=px(6))
-        guide.pack(fill="x", pady=(px(6), 0))
+        guide = frame(left, PALE, padx=px(10), pady=px(3))
+        guide.pack(fill="x", pady=(px(3), 0))
         self.route_title = label(guide, "", 10, TEAL, True)
         self.route_title.pack(anchor="w")
         self.route_help = label(guide, "", 9, MUTED)
@@ -172,7 +188,7 @@ class SpiralPage:
             "一键循环从 51F 出击，按各局倍率执行。分步操作仍用上方设置。"
             if self.route.enabled else "手动填写局数或勾选无限循环。每局战斗场数可在「路线编辑」中调整。"
         ))
-        if self.app.vars["spiral_mob_auto"].get() == "FULL":
+        if self.app.vars["spiral_mob_auto"].get() == "FULL" and not self.app.combat.boss_swap.get():
             self.cards.config(text="优先级 · FULL 不生效")
         else:
             count = len(ranks(self.app.spiral_priority))
@@ -206,9 +222,10 @@ class SpiralBattles:
                 self.order = OrderEditor(panel, app)
             else:
                 self.editors[key] = AxisEditor(panel, app, kind=key)
-        self.auto = compact(
-            header, "切换为 AUTO", lambda: self.apply(self.key, None), "secondary"
-        )
+        self.auto = {
+            mode: compact(header, "AUTO " + mode, lambda m=mode: self.apply(self.key, None, m), "secondary")
+            for mode in SPIRAL_AUTO_MODES
+        }
         self.save = compact(header, "保存配置", app.save, "primary")
         self.status = label(header, "", 10, TEAL, True)
         self.status.pack(side="left", fill="x", expand=True, padx=px(14))
@@ -224,15 +241,19 @@ class SpiralBattles:
             self.tabs[kind].config(
                 bg=TEAL if kind == key else PALE, fg=CARD if kind == key else TEAL
             )
-        self.auto.pack_forget()
+        for option in self.auto.values():
+            option.pack_forget()
         self.save.pack_forget()
         if key == "order":
             self.order.show()
             self.save.pack(side="right", before=self.status)
         else:
-            self.auto.pack(side="right", before=self.status)
+            for option in reversed(self.auto.values()):
+                option.pack(side="right", before=self.status, padx=px(2))
         if key != "order" and key not in self.loaded:
             self.load_profile(key)
+        if key != "order":
+            self.editors[key].populate()
         self.refresh()
 
     def load_profile(self, key):
@@ -242,16 +263,18 @@ class SpiralBattles:
         if not doc or editor.dirty:
             return
         try:
-            # 旧配置可能引用普通轴，只有螺旋库内的同一版本允许原地覆盖。
+            # 跨库轴只可另存。旧配置保留的不同版本仍按独立副本打开。
             path = next(
                 (
-                    p
-                    for p, name, updated, _ in axis_store.listing(editor.library)
-                    if (name, updated) == (doc["name"], doc.get("updated"))
+                    record[0]
+                    for record in axis_store.available(key)
+                    if record[1:3] == (doc["name"], doc.get("updated"))
+                    and axis_store.same_revision(read_json(record[0]), doc, editor.db)
                 ),
                 None,
             )
-            editor.display(deepcopy(doc), path)
+            # 和从轴库打开时一样，在绘制形态勾选框前迁移旧版鬼神化字段。
+            editor.display(axis_store.decode(deepcopy(doc), doc["team"], editor.db), path)
             if not path:
                 editor.status.config(text="已选副本 · 保存到本页轴库")
         except (KeyError, ValueError, OSError, TypeError) as exc:
@@ -272,13 +295,11 @@ class SpiralBattles:
             self.status.config(text="按战斗编排执行")
         else:
             self.status.config(text="默认  ·  " + profile.description)
-        self.auto.config(
-            state="disabled"
-            if self.app.control or profile.strategy == "AUTO"
-            else "normal"
-        )
+        for mode, option in self.auto.items():
+            selected = profile.strategy == "AUTO" and profile.auto_mode == mode
+            option.config(state="disabled" if self.app.control or selected else "normal")
 
-    def apply(self, key, doc):
+    def apply(self, key, doc, mode=None):
         if self.app.control or self.app.confirming:
             return
         if doc and doc.get("dual"):
@@ -296,9 +317,9 @@ class SpiralBattles:
         picker = self.app.combat.pickers[key]
         old = picker.profile
         picker.profile = (
-            SpiralBattle("战斗轴", deepcopy(doc))
+            SpiralBattle("战斗轴", deepcopy(doc), old.auto_mode)
             if doc
-            else SpiralBattle("AUTO", old.axis_doc)
+            else SpiralBattle("AUTO", old.axis_doc, mode or old.auto_mode)
         )
         if self.app.save():
             self.app.log(f"{picker.name} · 已启用「{picker.profile.description}」")

@@ -3,6 +3,8 @@
 import logging
 import os
 from pathlib import Path
+import shutil
+import threading
 import tkinter as tk
 from tkinter import ttk, messagebox
 import webbrowser
@@ -12,6 +14,7 @@ from .appearance import Text
 from .catalog import ROOT, read_json, write_json
 from .ui_kit import CARD, MUTED, TEAL, TEXT, button, font, frame, label, px
 from .updates import latest, parse_release, version_number
+from . import update_download
 
 CHECK_MS = 2 * 60 * 60 * 1000
 
@@ -21,6 +24,7 @@ class UpdateCenter:
         self.app = app
         self.root = app.root
         self.running = self.manual = False
+        self.updating = False
         self.pending = self.window = self.window_release = None
         self.open_after_check = False
         self.status = tk.StringVar(self.root)
@@ -129,6 +133,8 @@ class UpdateCenter:
             self.check(False)
 
     def check(self, manual):
+        if self.updating:
+            return
         if not manual and not self.enabled.get():
             return
         self.manual |= manual
@@ -176,10 +182,10 @@ class UpdateCenter:
         newest = self.current
         if manual or newest.newer:
             self.status.set(
-                f"发现新版本 {newest.tag}，可在「查看公告」中下载。"
+                f"发现新版本 {newest.tag}，可在「查看公告」中更新。"
                 if newest.newer else f"当前已是最新版本 v{APP_VERSION}"
             )
-        if self.open_after_check:
+        if self.open_after_check or (manual and newest.newer):
             self.open_after_check = False
             self.view()
         else:
@@ -226,6 +232,9 @@ class UpdateCenter:
         self.view()
 
     def view(self):
+        if self.updating:
+            self.window.lift()
+            return
         release = self.current
         if release is None:
             self.open_after_check = True
@@ -251,7 +260,6 @@ class UpdateCenter:
         y = self.root.winfo_rooty() + (self.root.winfo_height() - height) // 2
         win.geometry(f"{width}x{height}+{max(0, x)}+{max(0, y)}")
         win.minsize(px(480), px(330))
-        win.bind("<Escape>", lambda _: win.destroy())
         panel = frame(win, CARD, padx=px(22), pady=px(18))
         panel.pack(fill="both", expand=True)
         head = frame(panel)
@@ -268,13 +276,7 @@ class UpdateCenter:
         info.pack(fill="x", pady=px(6))
         title = label(panel, "", 11, TEXT, True, wraplength=px(430), justify="left")
         title.pack(fill="x")
-        footer = frame(panel)
-        footer.pack(side="bottom", fill="x")
-        button(
-            footer, "打开下载页", lambda: self.open_page(releases[picker.current()].url), "primary"
-        ).pack(side="right")
-        button(footer, "关闭", win.destroy).pack(side="right", padx=px(8))
-        label(footer, "仅打开 GitHub，不自动安装。", 9, MUTED).pack(side="left")
+        actions = InstallControls(self, panel, picker, releases)
         box = frame(panel)
         box.pack(fill="both", expand=True, pady=px(12))
         notes = Text(
@@ -295,6 +297,7 @@ class UpdateCenter:
 
         def display(event=None):
             item = releases[picker.current()]
+            actions.display(item)
             heading.config(text="发现新版本" if item.newer else "更新公告")
             date = f"   ·   {item.date}" if item.date else ""
             info.config(text=f"当前 v{APP_VERSION}   ·   公告 {item.tag}{date}")
@@ -323,3 +326,118 @@ class UpdateCenter:
         except (OSError, webbrowser.Error):
             pass
         messagebox.showinfo("请在浏览器打开下载页", url, parent=self.window)
+
+
+class InstallControls:
+    """公告里的下载与重启操作。工作线程只向主线程队列发送进度。"""
+
+    def __init__(self, center, panel, picker, releases):
+        self.center, self.app = center, center.app
+        self.win, self.picker = center.window, picker
+        self.cancel = threading.Event()
+        self.installing = False
+        self.can_install = update_download.portable(ROOT)
+        footer = frame(panel)
+        footer.pack(side="bottom", fill="x")
+        self.download = button(
+            footer, "打开下载页", lambda: center.open_page(releases[picker.current()].url), "secondary"
+        )
+        self.download.pack(side="left")
+        self.close = button(footer, "关闭", self.dismiss)
+        self.close.pack(side="right", padx=px(8))
+        self.install = button(footer, "一键更新", self.start, "primary")
+        self.progress = ttk.Progressbar(panel, maximum=100)
+        self.hint = label(panel, "", 9, MUTED, wraplength=px(430), justify="left")
+        self.hint.pack(side="bottom", fill="x", pady=px(6))
+        self.win.protocol("WM_DELETE_WINDOW", self.dismiss)
+        self.win.bind("<Escape>", lambda _: self.dismiss())
+
+    def display(self, item):
+        self.item = item
+        self.install.pack_forget()
+        if item == self.center.current and item.newer and self.can_install:
+            self.install.pack(side="right", before=self.close)
+            self.hint.config(text="请先保存修改。更新完成后自动重启，保留已保存的配置、队伍和战斗轴。")
+        elif item.newer and not self.can_install:
+            self.hint.config(text="一键更新适用于公开免安装版。当前目录请手动更新。")
+        else:
+            self.hint.config(text="")
+
+    def dismiss(self):
+        if not self.center.updating:
+            self.win.destroy()
+        elif not self.installing:
+            self.cancel.set()
+            self.close.config(state="disabled", text="取消中…")
+
+    def finish(self, reason):
+        self.center.updating = self.app.busy = self.installing = False
+        self.win.grab_release()
+        self.picker.config(state="readonly")
+        self.close.config(text="关闭", state="normal")
+        self.download.config(state="normal")
+        self.install.config(state="normal", text="重试更新")
+        self.progress.pack_forget()
+        self.hint.config(text=reason)
+        self.app.log("版本更新 · " + reason)
+
+    def show_progress(self, data):
+        value, text = data
+        if not self.cancel.is_set():
+            self.progress.config(value=value)
+            self.hint.config(text=f"{text}    {value:.0f}%")
+
+    def prepared(self, work):
+        if not work or self.cancel.is_set():
+            if work:
+                shutil.rmtree(work, ignore_errors=True)
+            self.finish("已取消更新，当前版本未更改。")
+            return
+        self.installing = True
+        self.close.config(state="disabled")
+        self.show_progress((99, "正在准备重启…"))
+
+        def failed(reason):
+            shutil.rmtree(work, ignore_errors=True)
+            self.finish("无法启动安装程序 · " + reason)
+
+        def restart(_):
+            self.show_progress((100, "安装包已就绪，正在退出…"))
+            self.app.root.after_idle(self.app.root.destroy)
+
+        self.app.background(lambda: update_download.handoff(work), restart, failed)
+
+    def start(self):
+        app = self.app
+        item = self.item
+        if self.center.updating or item != self.center.current or not item.newer:
+            return
+        if app.control or app.busy or app.confirming or app.shutdown.pending or app.root.grab_current():
+            self.hint.config(text="请先结束当前任务或关闭其他对话框，再更新。")
+            return
+        if any(editor.dirty for editor in app.editors):
+            self.hint.config(text="有未保存的战斗轴，请先保存或放弃修改，再更新。")
+            return
+        self.cancel.clear()
+        app.busy = self.center.updating = True
+        self.picker.config(state="disabled")
+        self.download.config(state="disabled")
+        self.install.config(state="disabled", text="正在更新…")
+        self.close.config(text="取消更新")
+        self.progress.pack(side="bottom", before=self.hint, fill="x", pady=px(4))
+        self.show_progress((0, "准备更新 " + item.tag))
+        self.win.grab_set()
+
+        def report(value, text):
+            app.jobs.put((self.show_progress, (value, text)))
+
+        def run():
+            try:
+                return update_download.prepare(item, report, self.cancel)
+            except update_download.Cancelled:
+                return None
+
+        def failed(reason):
+            self.finish("已取消更新。" if self.cancel.is_set() else "更新失败 · " + reason)
+
+        app.background(run, self.prepared, failed)

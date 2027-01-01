@@ -90,7 +90,9 @@ def portrait(frame, unique):
     # 两类弹窗使用不同立绘，按头像内部纹理小范围搜索缩放和位移。
     x, y, r = (857, 325, 56) if unique else (414, 222, 39)
     crop = frame[y - r : y + r, x - r : x + r]
-    return match_face(crop, "unique_" if unique else "normal_", range(28, 47, 3))
+    # 普通天赋的白虎头像在 36 像素时才有足够细节，步长 3 会跳过。
+    scales = range(28, 47, 3) if unique else range(28, 47)
+    return match_face(crop, "unique_" if unique else "normal_", scales)
 
 
 def match_face(crop, prefix, scales):
@@ -122,14 +124,45 @@ def popup(words):
             text in t and abs(x - cx) < 85 and abs(y - cy) < 26 for t, x, y in lines
         )
 
+    # 普通天赋重复时只展示图标，红字可能整行识别，也可能从逗号处分开。
+    # “继续”下移且会闪烁，红字完整时不依赖它。
+    if near("获得了新的潜在天赋", 640, 216):
+        learned = near("已习得", 575, 595)
+        converted = near("转换为道具", 705, 595)
+        if (learned and converted) or (
+            (learned or converted) and near("点击画面继续", 640, 644)
+        ):
+            return False, True
+
     if near("获取潜在天赋", 975, 157) and near("点击画面继续", 1065, 661):
         unique = True
-    elif near("潜在天赋", 640, 220) and near("点击画面继续", 640, 600):
+    elif near("潜在天赋", 640, 220) and (
+        near("点击画面继续", 640, 600)
+        or (near("获得了新的潜在天赋", 640, 220) and ability_row(words, False))
+    ):
+        # “继续”会闪烁。此时必须在指定位置读到完整的普通天赋名称。
         unique = False
     else:
         return None
     duplicate = any(("已习得" in t or "转换为道具" in t) for t, _, _ in lines)
     return unique, duplicate
+
+
+def ability_row(words, unique):
+    # 严格匹配名称，尤其保留普通潜能末尾的小、中、大。
+    y0 = 435 if unique else 322
+    names = {
+        canonical(t)
+        for t, (x, y), s in words
+        if abs(y - y0) <= 16
+        and s >= 0.72
+        and (765 <= x <= 1180 if unique else 485 <= x <= 995)
+    }
+    hits = [
+        a for a in abilities().values()
+        if a["unique"] == unique and canonical(a["name"]) in names
+    ]
+    return hits[0] if len(hits) == 1 else None
 
 
 def identify(frame, words, unique, duplicate):
@@ -150,21 +183,7 @@ def identify(frame, words, unique, duplicate):
             else None
         )
     else:
-        # 严格匹配名称，尤其保留普通潜能末尾的小、中、大。
-        y0 = 435 if unique else 322
-        names = {
-            canonical(t)
-            for t, (x, y), s in words
-            if abs(y - y0) <= 16
-            and s >= 0.72
-            and (765 <= x <= 1180 if unique else 485 <= x <= 995)
-        }
-        hits = [
-            a
-            for a in abilities().values()
-            if a["unique"] == unique and canonical(a["name"]) in names
-        ]
-        row = hits[0] if len(hits) == 1 else None
+        row = ability_row(words, unique)
         label = row["chara_label"] if unique and row else portrait(frame, False)
     if not row or label not in characters():
         raise ValueError("未核实潜能名称或角色头像")

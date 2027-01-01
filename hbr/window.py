@@ -7,6 +7,7 @@ from time import sleep
 from .feedback import nonblank
 
 SIZE = (1280, 720)
+SIZE_HINT = "1280×720（宽高各允许 ±1 像素）"
 u, g = c.WinDLL("user32", use_last_error=True), c.WinDLL("gdi32", use_last_error=True)
 H, INT, U, P = w.HANDLE, c.c_int, c.c_uint, c.c_void_p
 
@@ -64,19 +65,73 @@ def size_of(hwnd):
     return r.right, r.bottom
 
 
-def windows():
+def compatible_size(size):
+    return size is not None and abs(size[0] - SIZE[0]) <= 1 and abs(size[1] - SIZE[1]) <= 1
+
+
+def size_text(size):
+    return f"{size[0]}×{size[1]}" if size is not None else "尺寸读取失败"
+
+
+def normalize_frame(frame, dst=None):
+    """只在客户区有取整偏差时调整，保留模板、字体边缘和颜色采样值。"""
+    size = frame.shape[1], frame.shape[0]
+    if size == SIZE:
+        return frame
+    if not compatible_size(size):
+        raise ValueError(f"截图为 {size_text(size)}，需要 {SIZE_HINT}")
+    import cv2
+
+    return cv2.resize(frame, SIZE, dst=dst, interpolation=cv2.INTER_NEAREST_EXACT)
+
+
+def client_point(xy, size):
+    """标准坐标对应的客户区像素，与 INTER_NEAREST_EXACT 的像素中心取样一致。"""
+    x, y = xy
+    if not (0 <= x < SIZE[0] and 0 <= y < SIZE[1]):
+        raise ValueError("点击位置超出客户区")
+    x, y = int(x), int(y)
+    if size == SIZE:
+        return x, y
+    return (
+        (2 * x + 1) * size[0] // (2 * SIZE[0]),
+        (2 * y + 1) * size[1] // (2 * SIZE[1]),
+    )
+
+
+def _visible_windows():
     found = []
 
     @c.WINFUNCTYPE(INT, H, w.LPARAM)
     def visit(hwnd, _):
-        if visible(hwnd) and pid_of(hwnd) != os.getpid() and size_of(hwnd) == SIZE:
+        if visible(hwnd) and pid_of(hwnd) != os.getpid():
             text = title_of(hwnd)
             if text:
-                found.append((hwnd, text))
+                found.append((hwnd, text, size_of(hwnd), bool(minimized(hwnd))))
         return 1
 
     u.EnumWindows(visit, 0)
     return found
+
+
+def windows():
+    return [(h, name) for h, name, size, mini in _visible_windows()
+            if not mini and compatible_size(size)]
+
+
+def find_window(title):
+    named = [(h, size, mini) for h, name, size, mini in _visible_windows() if name == title]
+    if not named:
+        raise RuntimeError(f"未找到标题为「{title}」的可见窗口，请刷新窗口并核对完整标题")
+    choices = [h for h, size, mini in named if not mini and compatible_size(size)]
+    if len(choices) != 1:
+        sizes = "、".join(size_text(size) + ("（已最小化）" if mini else "")
+                         for _, size, mini in named)
+        raise RuntimeError(
+            f"「{title}」检测到的客户区为 {sizes}。需要唯一一个未最小化的窗口，"
+            f"尺寸为 {SIZE_HINT}，当前符合条件的有 {len(choices)} 个"
+        )
+    return choices[0]
 
 
 class CaptureError(RuntimeError):
@@ -85,31 +140,30 @@ class CaptureError(RuntimeError):
 
 class GameWindow:
     def __init__(self, title):
-        choices = [h for h, t in windows() if t == title]
-        if len(choices) != 1:
-            raise RuntimeError("需要唯一匹配标题的窗口，客户区须为 1280×720，请检查窗口模式与分辨率")
-        self.hwnd = choices[0]
+        self.hwnd = find_window(title)
         self.pid = pid_of(self.hwnd)
         self.title = title
         self.check()
 
     def check(self):
         h = self.hwnd
-        if (
-            not visible(h)
-            or minimized(h)
-            or pid_of(h) != self.pid
-            or title_of(h) != self.title
-            or size_of(h) != SIZE
-        ):
-            raise RuntimeError("窗口已关闭、最小化、改名或尺寸变化，已停止输入")
+        if not visible(h) or pid_of(h) != self.pid or title_of(h) != self.title:
+            raise RuntimeError(f"「{self.title}」窗口已关闭、隐藏或改名，已停止输入")
+        if minimized(h):
+            raise RuntimeError(f"「{self.title}」已最小化，请还原窗口后重试")
+        size = size_of(h)
+        if not compatible_size(size):
+            raise RuntimeError(
+                f"「{self.title}」当前客户区为 {size_text(size)}，需要 {SIZE_HINT}，已停止输入"
+            )
+        return size
 
     def visible_frame(self):
         """只读取前台客户区，供校准和用户明确启用的前台模式使用。"""
         from PIL import ImageGrab
         import numpy as np
 
-        self.check()
+        size = self.check()
 
         def origin():
             point = w.POINT()
@@ -118,12 +172,15 @@ class GameWindow:
             return point.x, point.y
 
         x, y = origin()
-        area = (x, y, x + SIZE[0], y + SIZE[1])
+        area = (x, y, x + size[0], y + size[1])
         image = ImageGrab.grab(bbox=area, all_screens=True)
-        self.check()
-        if (x, y) != origin() or image.size != SIZE:
-            raise RuntimeError("截图时游戏窗口发生移动，请重试")
-        return np.asarray(image.convert("RGB"))[:, :, ::-1].copy()
+        current = self.check()
+        if (x, y) != origin() or current != size or image.size != size:
+            raise RuntimeError(
+                f"截图时窗口位置或尺寸变化，客户区 {size_text(size)} → {size_text(current)}，"
+                f"截图 {size_text(image.size)}，请重试"
+            )
+        return normalize_frame(np.asarray(image.convert("RGB"))[:, :, ::-1].copy())
 
     def capture(self):
         for attempt in range(3):
@@ -137,8 +194,8 @@ class GameWindow:
     def _capture_once(self):
         import numpy as np
 
-        self.check()
-        h, (width, height) = self.hwnd, SIZE
+        width, height = self.check()
+        h = self.hwnd
         dc = get_dc(h)
         mem = create_dc(dc)
         bmp = bitmap(dc, width, height)
@@ -151,7 +208,8 @@ class GameWindow:
                 ok = render(h, mem, 3)  # PW_CLIENTONLY | PW_RENDERFULLCONTENT
                 if not ok and c.get_last_error() == 5:
                     raise PermissionError(
-                        "Windows 拒绝后台截图（错误 5），请检查游戏和助手权限是否一致。可用前台只读校准。"
+                        f"Windows 拒绝后台截图（错误 5，客户区 {width}×{height}），"
+                        "请检查游戏和助手权限是否一致。可用前台只读校准。"
                     )
             finally:
                 select(mem, old)
@@ -160,7 +218,10 @@ class GameWindow:
             if not ok or pixels(mem, bmp, 0, height, frame.ctypes.data, header, 0) != height:
                 raise CaptureError("后台截取失败，客户端可能不支持 PrintWindow")
             bgr = frame[:, :, :3].copy()
-            return nonblank(bgr)
+            current = self.check()
+            if current != (width, height):
+                raise CaptureError(f"后台截图期间客户区从 {width}×{height} 变为 {size_text(current)}")
+            return normalize_frame(nonblank(bgr))
         finally:
             if bmp:
                 delete(bmp)
@@ -174,11 +235,8 @@ class GameWindow:
             raise c.WinError(c.get_last_error())
 
     def click(self, xy, *, hold=0.055):
-        self.check()
-        x, y = xy
-        if not (0 <= x < SIZE[0] and 0 <= y < SIZE[1]):
-            raise ValueError("点击位置超出客户区")
-        point = (int(y) << 16) | int(x)
+        x, y = client_point(xy, self.check())
+        point = (y << 16) | x
         self.post(0x200, 0, point)
         self.post(0x201, 1, point)
         try:
@@ -186,6 +244,15 @@ class GameWindow:
         finally:
             if pid_of(self.hwnd) == self.pid:
                 self.post(0x202, 0, point)
+
+    def scroll(self, xy, ticks):
+        """WM_MOUSEWHEEL 的坐标使用屏幕坐标，消息仍只发给目标窗口。"""
+        x, y = client_point(xy, self.check())
+        pt = w.POINT(x, y)
+        if not to_screen(self.hwnd, c.byref(pt)):
+            raise RuntimeError("列表位置无效，未滚动")
+        self.post(0x200, 0, (y << 16) | x)
+        self.post(0x20A, (ticks * 120 & 0xffff) << 16, ((pt.y & 0xffff) << 16) | (pt.x & 0xffff))
 
     def pickup(self):
         self.check()

@@ -24,7 +24,7 @@ def panel_scores(frame):
     )
     _, header, _, (_, dy) = cv2.minMaxLoc(top)
     # 取消在基础布局中从 x=685 开始，多目标时左移到 491，
-    # 方向键选中顶部形态按钮时又会右移到 807。
+    # 方向键选中形态或伤害限制器按钮时再右移 122 像素。
     # 根据顶部按钮的实际纵向偏移，在同一条快捷键栏内定位「取消」。
     y = 688 + dy - 4
     bottom = cv2.matchTemplate(
@@ -34,9 +34,34 @@ def panel_scores(frame):
     return header, cancel, 420 + dx
 
 
+CONTROL_CANCEL_X = (613, 807)
+
+
+def panel_confirmed(header, cancel, x):
+    if header > 0.72 and cancel > 0.80:
+        return True
+    # 底栏半透明。仅当一个按钮匹配度高且「取消」位于已知布局时容忍另一个分数略低。
+    return (
+        ((header >= 0.82 and cancel >= 0.74) or (header >= 0.70 and cancel >= 0.85))
+        and any(abs(x - anchor) <= 6 for anchor in (491, 685, *CONTROL_CANCEL_X))
+    )
+
+
 def panel(frame):
-    header, cancel, _ = panel_scores(frame)
-    return header > 0.72 and cancel > 0.8
+    return panel_confirmed(*panel_scores(frame))
+
+
+def kishin_button(frame):
+    """手冢咲独立按钮的文字。与列表中的技能描述分开读取。"""
+    from .vision import recognize_line
+
+    text, score = recognize_line(frame[38:72, 590:700])
+    return text == "鬼神化" and score >= 0.92
+
+
+def kishin_focus(frame):
+    # 选中时整圈亮粉色发光，未选中时只有细边框。
+    return (frame[20:92, 500:739, 2] > 220).sum() > 4000 and kishin_button(frame)
 
 
 def target_page(frame):

@@ -268,13 +268,15 @@ class AxisEditor:
         self.populate()
 
     def populate(self):
-        rows = store.listing(self.library)
+        rows = store.available(self.kind)
         q = self.query.get().strip().casefold()
         self.records = [
             r for r in (rows if self.latest else reversed(rows)) if q in r[1].casefold()
         ]
         self.listing.delete(0, "end")
-        for i, (path, name, _, count) in enumerate(self.records):
+        for i, record in enumerate(self.records):
+            path, _, _, count = record
+            name = store.record_name(record, self.kind)
             self.listing.insert("end", f"{count}行  ·  {name}")
             if path == self.path:
                 self.listing.selection_set(i)
@@ -347,6 +349,7 @@ class AxisEditor:
                     images[actor, 30], self.photo(team, person, 30, alternate=True)
                 )
         self.doc, self.path = doc, path
+        borrowed = path is not None and path.parent != self.library
         self.name.set(doc["name"])
         self.dirty = False
         clear(self.body)
@@ -356,12 +359,16 @@ class AxisEditor:
         ttk.Entry(bar, textvariable=self.name, font=font(), width=17).pack(
             side="left", padx=px(8), fill="x", expand=True
         )
-        for title, fn, kind in [
-            ("保存并启用", self.enable, "primary"),
-            ("覆盖原轴" if path else "保存", self.save, "secondary"),
-            ("另存为新轴" if path else "另存为", self.copy, "normal"),
-            ("导出", self.export, "normal"),
-        ]:
+        actions = [("启用副本" if borrowed else "保存并启用", self.enable, "primary")]
+        if borrowed:
+            actions.append(("另存到本库", self.copy, "secondary"))
+        else:
+            actions.extend([
+                ("覆盖原轴" if path else "保存", self.save, "secondary"),
+                ("另存为新轴" if path else "另存为", self.copy, "normal"),
+            ])
+        actions.append(("导出", self.export, "normal"))
+        for title, fn, kind in actions:
             compact(bar, title, fn, kind).pack(side="right", padx=(px(4), 0))
         info = frame(self.body)
         info.pack(fill="x", pady=(px(8), px(6)))
@@ -374,7 +381,10 @@ class AxisEditor:
             9,
             MUTED,
         ).pack(side="left")
-        self.status = label(info, "已存战斗轴" if path else "新建战斗轴", 9, TEAL)
+        status = "已存战斗轴" if path else "新建战斗轴"
+        if borrowed:
+            status = "来自普通轴库" if self.kind else "来自关底 BOSS 轴库"
+        self.status = label(info, status, 9, TEAL)
         self.status.pack(side="right")
         people = frame(self.body)
         people.pack(fill="x")
@@ -427,7 +437,7 @@ class AxisEditor:
         bottom.pack(side="bottom", fill="x", pady=(px(5), 0))
         self.hint = label(bottom, "", 9, MUTED)
         self.hint.pack(side="left")
-        if path:
+        if path and not borrowed:
             compact(bottom, "移入回收站", self.remove, "stop").pack(side="right")
         holder = frame(self.body)
         holder.pack(fill="both", expand=True)
@@ -869,6 +879,8 @@ class AxisEditor:
             return False
 
     def save(self):
+        if self.path and self.path.parent != self.library:
+            return self.copy()
         if self.path:
             if not messagebox.askyesno(
                 "覆盖原轴",
@@ -889,7 +901,7 @@ class AxisEditor:
         return self.persist(name, None) if name else False
 
     def remove(self):
-        if not self.path or not messagebox.askyesno(
+        if not self.path or self.path.parent != self.library or not messagebox.askyesno(
             "移入回收站", "将当前轴移入本轴库的回收站？已启用的任务配置会保留。"
         ):
             return

@@ -10,11 +10,11 @@ from .foreground import ForegroundWindow
 from .background import BackgroundWindow
 from .axis_screen import BattleImages, Reservation, bar_light, usable
 from .party_read import SLOTS, panel, command_page, target_page, template, similarity
-from .party_pages import arrow, scan_focus, switch_icon, title_strip
+from .party_pages import skill_key, scan_focus, switch_icon, title_strip
 from .axis_paging import locate, moved
 from .axis_special import (
     SIDE_POINT, KAREN_FORMS, change_preview, change_visible,
-    changes_portrait, form_point, side_button,
+    changes_portrait, form_point, ghost_turns, is_tezuka, side_button,
     LIMITER_POINT, limiter_state, skill_offset,
 )
 from .overdrive import ENTRY, read_menu, selection_point, badge
@@ -24,12 +24,13 @@ from .flow import END
 from .skirmish_cycle import check_return
 from .feedback import ClickAttempts, Loading, Recover, MAX_ATTEMPTS
 from .catalog import ROOT
-from .cn_layout import turn_from_crop
+from .cn_layout import turn_digits, turn_from_crop
 
 # 选档后旧指令页可能短暂重现。等待进场动画，再逐帧校验站位。
 OD_ENTRY_DELAY = 1.2
 PARTY_CHECK_LIMIT = 48
 FIRST_TURN_TIMEOUT = 6.0
+FIRST_TURN_MAX_WAIT = 18.0
 
 
 def manual_command(frame):
@@ -75,14 +76,73 @@ class EndOfBattle(Exception):
     pass
 
 
+def filtered_first_turn(frame):
+    """单字与整行冲突时，抑制浅色立绘，保留回合数字的细笔画。"""
+    gray = cv2.cvtColor(frame[446:479, 88:201], cv2.COLOR_BGR2GRAY)
+
+    def read(region, gain):
+        contrast = cv2.convertScaleAbs(region, alpha=gain)
+        large = cv2.resize(contrast, None, fx=3, fy=3)
+        return recognize_line(cv2.cvtColor(large, cv2.COLOR_GRAY2BGR))
+
+    # 宽行覆盖第二位数字，不能只截取第一个 1 来判断首回合。
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    strokes = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
+    text, score = read(strokes[2:28, 2:106], 3)
+    if turn_digits(text) != "1" or score < 0.95:
+        return False
+    # 独立复核数字与周边背景的亮度差，去掉右侧服装边缘。
+    detail = cv2.subtract(gray, cv2.blur(gray, (7, 7)))
+    digit, score = read(detail[2:28, 63:86], 5)
+    return digit == "1" and score >= 0.90
+
+
+def verify_separated_turn(frame, expected):
+    # 背景亮线可能被认作短横线。额外取宽数字区，覆盖第 11 回合的第二个 1。
+    region = cv2.resize(frame[446:476, 145:195], None, fx=3, fy=3)
+    digits, score = recognize_line(region)
+    return int(expected) if digits == expected and score >= 0.95 else None
+
+
+def single_turn_one(frame):
+    """国服 720p 的单个 1。角色手部可能紧贴数字，不能直接截掉第二位。"""
+    # 同时核对 1 的斜头、竖笔，以及第二位所在区域。零星的武器反光
+    # 可以出现在右侧，但多行亮笔画可能是 T10～T19，交回完整读数流程。
+    if (frame[454, 157:160].min(1) >= 205).sum() < 2:
+        return False
+    if (frame[455:468, 161:163].min((1, 2)) >= 205).sum() < 12:
+        return False
+    right = frame[452:469, 165:194].min(2) >= 200
+    if right.any(1).sum() >= 10:
+        return False
+
+    line = cv2.resize(frame[448:474, 90:168], None, fx=3, fy=3)
+    text, score = recognize_line(line)
+    if text != "turn1" or score < 0.95:
+        return False
+    digit, score = recognize_line(line[:, (150 - 90) * 3:])
+    return digit == "1" and score >= 0.95
+
+
 def ocr_turn(frame):
     # 角色可能遮住 TURN 左半边，整行与数字独立读到同一结果才直接采用。
     line = cv2.resize(frame[448:474, 90:180], None, fx=3, fy=3)
     text, confidence = recognize_line(line)
-    found = re.fullmatch(r"turn([1-9]\d?)", text)
-    if found and confidence >= 0.90:
+    if confidence >= 0.90 and re.fullmatch(r"turn1[a-z]?", text) and single_turn_one(frame):
+        return 1
+    expected = turn_digits(text)
+    if expected and confidence >= 0.90:
         digits, score = recognize_line(line[:, 171:])
-        if digits == found[1]:
+        if "-" in text:
+            if digits.isdecimal() and digits != expected and score >= 0.90:
+                return None
+            return verify_separated_turn(frame, expected)
+        if expected == "1" and digits != "1":
+            if digits.isdecimal() and score >= 0.90:
+                return None
+            if confidence >= 0.92 and filtered_first_turn(frame):
+                return 1
+        if digits == expected:
             if score >= 0.95:
                 return int(digits)
             # 待机动作可能与数字相叠，换一个取景范围再次核对。
@@ -95,7 +155,7 @@ def ocr_turn(frame):
             if not (second.isdecimal() and second != digits):
                 for region in (frame[447:476, 93:190], frame[446:477, 90:178]):
                     value, certainty = recognize_line(cv2.resize(region, None, fx=3, fy=3))
-                    if value != text or certainty < 0.95:
+                    if turn_digits(value) != expected or certainty < 0.95:
                         break
                 else:
                     return int(digits)
@@ -105,8 +165,11 @@ def ocr_turn(frame):
         for w, _, s in sorted(recognize(crop), key=lambda item: item[1][0])
         if s >= 0.88
     )
-    found = re.fullmatch(r"turn([1-9]\d?)", canonical(words))
-    return int(found[1]) if found else None
+    text = canonical(words)
+    expected = turn_digits(text)
+    if expected and "-" in text:
+        return verify_separated_turn(frame, expected)
+    return int(expected) if expected else None
 
 
 def save_turn_failure(frame, log, *, spiral=False):
@@ -153,13 +216,17 @@ class FirstTurnCheck:
             self.previous = None
             return False
         self.readings.append(f"T{turn}" if turn else "未读清")
+        elapsed = control.elapsed() - self.started
         if turn is not None and turn == self.previous:
             if turn == 1:
                 if len(self.readings) > 2:
                     log(f"已连续确认 T1 · 共核对 {len(self.readings)} 帧")
                 return True
             reason = f"连续两帧确认当前为 T{turn}，无法从 T1 开始"
-        elif control.elapsed() - self.started >= FIRST_TURN_TIMEOUT:
+        # 首次加载识别模型较慢时，给第二帧和一次重读留出时间，仍需连续两帧一致。
+        elif elapsed >= FIRST_TURN_MAX_WAIT or (
+            elapsed >= FIRST_TURN_TIMEOUT and len(self.readings) >= 3
+        ):
             reason = "首回合识别超时，未能连续确认回合数"
         else:
             if turn != 1 and self.previous in (None, 1) and len(self.readings) <= 2:
@@ -517,7 +584,9 @@ class AxisLive:
             if identify(ready) == target:
                 self.log(f"{step.label} · 当前头像已匹配，跳过 CHANGE")
                 return
-        self.open_panel(slot)
+        ref = self.open_panel(slot)
+        if is_tezuka(person):
+            return self.tezuka_form(step, person, ref)
 
         def button(f):
             if not panel(f):
@@ -540,6 +609,46 @@ class AxisLive:
 
         self.wait_party(changed, self.order, timeout=8)
         self.log(f"{step.label} · 已核对形态和队伍")
+
+    def tezuka_form(self, step, person, ref):
+        # 鬼神化不改变头像，按当前面板决定是否发动，不按轴行数推算持续时间。
+        def same_panel(f):
+            return panel(f) and similarity(ref[85:345, 15:310], f[85:345, 15:310]) >= 0.82
+
+        remaining = None
+
+        def read(f):
+            nonlocal remaining
+            remaining = ghost_turns(f) if self.images.order(f) == self.order else None
+            return remaining
+
+        self.wait_frame(same_panel, 5, identity=read)
+        if remaining == 0:
+            self.special_click(lambda f: form_point(f, person) if same_panel(f) else None)
+            self.wait(0.50)
+
+            def confirmed(f):
+                if manual_command(f):
+                    return "command" if self.images.order(f) == self.order else None
+                return read(f) or None
+
+            frame = self.wait_frame(lambda f: manual_command(f) or same_panel(f), 8, identity=confirmed)
+            if manual_command(frame):
+                self.log(f"{step.label} · 已点击鬼神化并返回指令页")
+                return
+        else:
+            self.log(f"{step.label} · 鬼神化剩余 {remaining} 回合，跳过重复发动")
+
+        # 部分画面仍停留在技能页。只在同一角色的倒计时仍显示时取消一次。
+        fresh = self.capture()
+        if manual_command(fresh):
+            self.wait_party(manual_command, self.order, timeout=6)
+            return
+        if not same_panel(fresh) or not read(fresh):
+            raise RuntimeError(f"{step.label} · 鬼神化倒计时未确认，未发送取消键")
+        self.panel_key(cancel=True)
+        self.wait_party(manual_command, self.order, timeout=6)
+        self.log(f"{step.label} · 已确认鬼神化剩余 {remaining} 回合，继续战斗轴")
 
     def side_skill(self, step):
         if self.order[:3] != step.front:
@@ -578,34 +687,38 @@ class AxisLive:
         self.wait_party(used, self.order, timeout=8)
         self.log("已确认右侧技能按钮消失或次数减少")
 
-    def down(self):
+    def panel_key(self, *, cancel=False):
         self.wait()
         if self.control.version != self.version:
-            raise RuntimeError("技能翻页前画面已失效")
+            raise RuntimeError("技能页按键前画面已失效")
         if self.cfg.use_mouse or (
             self.cfg.restore_cursor and foreground() == self.window.hwnd
         ):
             self.window.check()
             if foreground() != self.window.hwnd:
-                raise RuntimeError("前台游戏失焦，未翻页")
-            arrow(False)
+                raise RuntimeError("前台游戏失焦，未发送技能页按键")
+            skill_key(False, cancel=cancel)
             try:
                 # 暂停也必须先释放按键，避免持续按住而跳过整页。
                 sleep(0.065)
             finally:
-                arrow(True)
+                skill_key(True, cancel=cancel)
         else:
             if self.cfg.enhanced:
                 self.window.ready()
                 self.window.activate()
                 self.window.ready()
             self.window.check()
-            self.window.post(0x100, 0x28, 0x01500001)
+            vk, flags = (0x08, 0x000E0001) if cancel else (0x28, 0x01500001)
+            self.window.post(0x100, vk, flags)
             try:
                 sleep(0.065)
             finally:
                 self.window.check()
-                self.window.post(0x101, 0x28, 0xC1500001)
+                self.window.post(0x101, vk, flags | 0xC0000000)
+
+    def down(self):
+        self.panel_key()
         self.wait(0.45)
         return self.wait_frame(panel, 4)
 
