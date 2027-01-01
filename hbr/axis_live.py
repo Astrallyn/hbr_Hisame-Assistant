@@ -75,11 +75,34 @@ class EndOfBattle(Exception):
     pass
 
 
+def single_turn_one(frame):
+    """国服 720p 的单个 1。角色手部可能紧贴数字，不能直接截掉第二位。"""
+    # 同时核对 1 的斜头、竖笔，以及第二位所在区域。零星的武器反光
+    # 可以出现在右侧，但多行亮笔画可能是 T10～T19，交回完整读数流程。
+    if (frame[454, 157:160].min(1) >= 205).sum() < 2:
+        return False
+    if (frame[455:468, 161:163].min((1, 2)) >= 205).sum() < 12:
+        return False
+    right = frame[452:469, 165:194].min(2) >= 200
+    if right.any(1).sum() >= 10:
+        return False
+
+    line = cv2.resize(frame[448:474, 90:168], None, fx=3, fy=3)
+    text, score = recognize_line(line)
+    if text != "turn1" or score < 0.95:
+        return False
+    digit, score = recognize_line(line[:, (150 - 90) * 3:])
+    return digit == "1" and score >= 0.95
+
+
 def ocr_turn(frame):
     # 角色可能遮住 TURN 左半边，整行与数字独立读到同一结果才直接采用。
     line = cv2.resize(frame[448:474, 90:180], None, fx=3, fy=3)
     text, confidence = recognize_line(line)
     found = re.fullmatch(r"turn([1-9]\d?)", text)
+    # 整行可能把手套读成尾随字母。明确的多位数字不能被短取景覆盖。
+    if confidence >= 0.90 and re.fullmatch(r"turn1[a-z]?", text) and single_turn_one(frame):
+        return 1
     if found and confidence >= 0.90:
         digits, score = recognize_line(line[:, 171:])
         if digits == found[1]:

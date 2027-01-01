@@ -88,7 +88,13 @@ def form_point(frame, person):
     if not is_tezuka(person):
         return CHANGE_POINT if change_visible(frame) else None
     # 鬼神化是单向发动。每行重新找按钮，不用头像或上次发动时间推断。
-    return ghost_point(frame)
+    point = ghost_point(frame)
+    if point:
+        x, y = point
+        # 读队只关心按钮是否存在；执行时还需排除灰色不可用的文字。
+        if (frame[y - 17:y + 17, x - 50:x + 50].min(axis=2) > 200).sum() > 100:
+            return point
+    return None
 
 
 def ghost_point(frame):

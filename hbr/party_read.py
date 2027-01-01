@@ -39,6 +39,19 @@ def panel(frame):
     return header > 0.72 and cancel > 0.8
 
 
+def kishin_button(frame):
+    """手冢咲独立按钮的文字。与列表中的技能描述分开读取。"""
+    from .vision import recognize_line
+
+    text, score = recognize_line(frame[38:72, 590:700])
+    return text == "鬼神化" and score >= 0.92
+
+
+def kishin_focus(frame):
+    # 选中时整圈亮粉色发光，未选中时只有细边框。
+    return (frame[20:92, 500:739, 2] > 220).sum() > 4000 and kishin_button(frame)
+
+
 def target_page(frame):
     """选人时指令按钮仍能匹配。先检查同一高度的两段粉线，再核对中间的「选择对象」。"""
     mask = cv2.inRange(frame[470:495, 36:1020], (170, 130, 195), (255, 231, 255))

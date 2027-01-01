@@ -13,6 +13,7 @@ from .party_read import (
     face,
     panel,
     panel_scores,
+    kishin_focus,
     command_page,
     exchanged,
     template,
@@ -106,7 +107,7 @@ def scan_focus(frame):
     # 不点击形态按钮，也不把它当作第一项技能。
     header, cancel, x = panel_scores(frame)
     if header > 0.72 and cancel > 0.8 and min(abs(x - (base + 122)) for base in (491, 685)) <= 12:
-        if change_visible(frame) or ghost_point(frame) is not None:
+        if change_visible(frame) or kishin_focus(frame) or ghost_point(frame) is not None:
             return FORM_FOCUS
     # 普攻和技能均有弧形光圈。光圈可能被技能切换图标遮住。
     default = max(ring_score(frame, 58, 432), ring_score(frame, 257, 432, True))
@@ -117,6 +118,8 @@ def scan_focus(frame):
     ]
     if default >= 0.56 and max(scores) < 0.65:
         return 0
+    if kishin_focus(frame):
+        return FORM_FOCUS
     if max(scores) >= 0.65:
         return 1 + int(np.argmax(scores))
     return selected_line(frame) or None
@@ -161,7 +164,7 @@ def scan_step(first, before, frame, count, focus):
         if not title_matches(frame, 3, before, 3) and focus in (3, None):
             return 3
         return None
-    if count and focus in (0, None):
+    if count >= skill_layout(first)[0] and focus in (0, None):
         at_top = same_page(frame, first)
         if count > 3 and at_top and not same_page(before, first):
             return 0
