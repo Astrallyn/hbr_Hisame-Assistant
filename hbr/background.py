@@ -9,7 +9,7 @@ from time import sleep
 
 from .window import (
     GameWindow,
-    SIZE,
+    client_point,
     api,
     u,
     pressed,
@@ -72,9 +72,10 @@ class BackgroundWindow(GameWindow):
         return cursor() == origin and not manual_input()
 
     def ready(self):
-        self.check()
+        size = self.check()
         if self.stop():
             raise RuntimeError("已暂停或停止，取消后台点击")
+        return size
 
     def activate(self):
         result = c.c_size_t()
@@ -104,18 +105,25 @@ class BackgroundWindow(GameWindow):
             self.post(WM_LBUTTONUP, 0, point)
 
     def click(self, xy, *, hold=HOLD_SECONDS):
-        self.ready()
-        x, y = map(int, xy)
-        if not (0 <= x < SIZE[0] and 0 <= y < SIZE[1]):
-            raise ValueError("点击位置超出客户区")
-        point = (y << 16) | x
+        return self.at_point(xy, lambda point: self.press(point, hold))
+
+    def scroll(self, xy, ticks):
+        scroll = super().scroll
+        return self.at_point(xy, lambda _: scroll(xy, ticks))
+
+    def at_point(self, xy, perform):
+        size = self.ready()
+        x, y = client_point(xy, size)
         if self.restore and manual_input():
             raise CursorMoved("检测到手动按键，暂不定位")
         self.activate()
-        self.ready()
+        current = self.ready()
+        if current != size:
+            x, y = client_point(xy, current)
+        point = (y << 16) | x
         if not self.restore:
             self.post(WM_MOUSEMOVE, 0, point)
-            self.press(point, hold)
+            perform(point)
             return
 
         target = target_point(self.hwnd, (x, y))
@@ -125,15 +133,15 @@ class BackgroundWindow(GameWindow):
         move(target)
         displaced = False
         try:
-            self.ready()
-            if target_point(self.hwnd, (x, y)) != target:
+            current = client_point(xy, self.ready())
+            if target_point(self.hwnd, current) != target or current != (x, y):
                 raise RuntimeError("游戏窗口发生移动，未点击")
             if manual_input():
                 raise CursorMoved("检测到手动按键，取消点击")
             if cursor() != target:
                 displaced = True
                 raise CursorMoved("定位时鼠标移动，未点击")
-            self.press(point, hold)
+            perform(point)
             sleep(RESTORE_DELAY)
         finally:
             # 已发出按下时禁止在此处补点。保留用户的新位置，交给上层核对结果。

@@ -4,7 +4,7 @@ from tkinter import ttk, filedialog, messagebox
 from .ui_kit import frame, label, button, card, px, font, NAVY, MUTED, TEXT
 from .appearance import Text, Canvas
 from .vision import labels, required, template_path, save_template, Detector, recognize
-from .window import GameWindow, SIZE
+from .window import GameWindow, SIZE_HINT, normalize_frame
 
 NAMES = dict(
     home="强化 / 养成",
@@ -166,8 +166,12 @@ class Calibration:
             self.show(cv2.imdecode(np.fromfile(path, np.uint8), 1))
 
     def show(self, bgr):
-        if bgr is None or bgr.shape[:2] != SIZE[::-1]:
-            return messagebox.showwarning("尺寸不符", "请使用 1280×720 原始客户区截图，不包含标题栏")
+        if bgr is None:
+            return messagebox.showwarning("截图读取失败", f"请使用 {SIZE_HINT} 的客户区截图")
+        try:
+            bgr = normalize_frame(bgr)
+        except ValueError as exc:
+            return messagebox.showwarning("尺寸不符", f"{exc}，不包含标题栏")
         self.image, self.words, self.box, self.start = bgr, None, None, None
         self.paint()
         self.write("识别中…")

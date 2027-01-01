@@ -12,6 +12,12 @@
 /hbr/*
 !/hbr/*.py
 !/hbr/feiyu.ico
+!/tests/
+/tests/*
+!/tests/test_*.py
+!/tests/fixtures/
+/tests/fixtures/*
+!/tests/fixtures/spiral_turn.png
 !/launcher/
 /launcher/*
 !/launcher/Launcher.cs

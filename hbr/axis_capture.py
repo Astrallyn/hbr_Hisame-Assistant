@@ -7,6 +7,7 @@ import numpy as np
 from .window import (
     GameWindow,
     SIZE,
+    normalize_frame,
     g,
     api,
     H,
@@ -32,9 +33,8 @@ def frames(window):
     if not isinstance(window, GameWindow):
         yield window.capture
         return
-    window.check()
+    w, h = window.check()
     front = isinstance(window, ForegroundWindow)
-    w, h = SIZE
     dc = get_dc(window.hwnd)
     mem = create_dc(dc)
     bmp = bitmap(dc, w, h)
@@ -45,24 +45,28 @@ def frames(window):
         buffer = np.empty((h, w, 4), dtype=np.uint8)
         bgr = np.empty((h, w, 3), dtype=np.uint8)
 
+        normalized = np.empty((*SIZE[::-1], 3), dtype=np.uint8) if (w, h) != SIZE else None
+
         def get():
-            if front:
-                window.ensure_active()
-            else:
-                window.check()
+            current = window.ensure_active() if front else window.check()
+            if current != (w, h):
+                # 尺寸在容差内变化时，不能继续读取旧尺寸的位图。
+                return window.capture()
             old = select(mem, bmp)
             try:
-                ok = (
-                    copy_pixels(mem, 0, 0, w, h, dc, 0, 0, 0x00CC0020)
-                    if front
-                    else render(window.hwnd, mem, 3)
-                )
+                if front:
+                    ok = copy_pixels(mem, 0, 0, w, h, dc, 0, 0, 0x00CC0020)
+                else:
+                    c.set_last_error(0)
+                    ok = render(window.hwnd, mem, 3)
+                    if not ok and c.get_last_error() == 5:
+                        raise PermissionError(f"Windows 拒绝 OD 后台截图（错误 5，客户区 {w}×{h}）")
             finally:
                 select(mem, old)
             if not ok or pixels(mem, bmp, 0, h, buffer.ctypes.data, header, 0) != h:
-                raise RuntimeError("OD 截图失败")
+                raise RuntimeError(f"OD 截图失败，客户区 {w}×{h}")
             cv2.cvtColor(buffer, cv2.COLOR_BGRA2BGR, dst=bgr)
-            return bgr
+            return normalize_frame(bgr, normalized)
 
         yield get
     finally:

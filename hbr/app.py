@@ -50,7 +50,7 @@ from .settings import (
     INPUT_MODES,
     INPUT_NOTES,
 )
-from .window import Hotkeys, windows, dpi_aware
+from .window import Hotkeys, windows, dpi_aware, find_window, size_of, size_text, SIZE_HINT
 from .extensions import build_hooks
 from .runner import Control, Stopped, run
 from .shutdown import ShutdownPanel, GRACE_SECONDS
@@ -349,12 +349,24 @@ class App:
         )
 
     def refresh_windows(self, notify=True):
-        names = [t for _, t in windows()]
+        matches = windows()
+        names = [t for _, t in matches]
         self.title_input["values"] = names
         if hasattr(self, "spiral_page"):
             self.spiral_page.window["values"] = names
         if notify:
-            self.log(f"找到 {len(names)} 个符合尺寸的窗口，请从列表选择准确标题")
+            title = self.vars["title"].get().strip()
+            if title and names.count(title) != 1:
+                try:
+                    find_window(title)
+                except RuntimeError as exc:
+                    self.log(str(exc))
+                    return
+            sizes = "、".join(size_text(size_of(h)) for h, _ in matches)
+            if sizes:
+                self.log(f"找到 {len(names)} 个符合尺寸的窗口 · 客户区 {sizes}，请选择准确标题")
+            else:
+                self.log(f"未找到符合尺寸的窗口，客户区需要 {SIZE_HINT}")
 
     def update_summary(self):
         self.combat.refresh()
