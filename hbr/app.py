@@ -449,6 +449,8 @@ class App:
         )
 
     def show(self, index):
+        if index == 1:
+            self.axis.populate()
         if index == self.spiral_index:
             self.spiral_page.overview()
         if index in (0, self.spiral_index):

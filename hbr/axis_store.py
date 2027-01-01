@@ -6,7 +6,7 @@ from copy import deepcopy
 from .catalog import ROOT, read_json, write_json
 from .settings import Action, validate_axis
 from .skill_elements import display_names
-from .axis_special import can_change, changes_portrait
+from .axis_special import can_change, changes_portrait, is_tezuka
 
 LIBRARY = ROOT / "axes"
 MAX_SIDE_USES = 99
@@ -264,6 +264,17 @@ def validate(doc, db, *, allow_pending_target=False):
         ):
             raise ValueError(f"第 {turn} 行前排位置有误")
         defaults = row.get("defaults", [])
+        # 兼容本地旧轴。统一在形态切换阶段执行，避免同一人重复鬼神化。
+        if "kishin" in row:
+            actor = row["kishin"]
+            if type(actor) is not int or actor not in selected or not is_tezuka(member(doc, actor)):
+                raise ValueError(f"第 {turn} 行鬼神化需要手冢咲在前排")
+            changes = row.setdefault("changes", [])
+            if not isinstance(changes, list):
+                raise ValueError(f"第 {turn} 行切换形态的角色无效")
+            if actor not in changes:
+                changes.append(actor)
+            del row["kishin"]
         changes = row.get("changes", [])
         if (
             not isinstance(changes, list)
@@ -376,7 +387,7 @@ def decode(doc, team, db):
     return doc
 
 
-def listing(folder=LIBRARY):
+def listing(folder=LIBRARY, *, dual=None):
     records = []
     for path in folder.glob("*.json"):
         try:
@@ -385,6 +396,7 @@ def listing(folder=LIBRARY):
                 doc["version"] == 2
                 and isinstance(doc["name"], str)
                 and isinstance(doc["updated"], str)
+                and (dual is None or doc.get("dual", False) is dual)
             ):
                 records.append((path, doc["name"], doc["updated"], len(doc["turns"])))
         except (ValueError, OSError, KeyError, TypeError):
@@ -392,7 +404,39 @@ def listing(folder=LIBRARY):
     return sorted(records, key=lambda item: item[2], reverse=True)
 
 
+def available(kind, *, dual=None):
+    """普通轴与关底 BOSS 轴可跨库选用。道中小怪仍用独立轴库。"""
+    rows = listing(library(kind), dual=dual)
+    if kind in (None, "boss"):
+        other = "boss" if kind is None else None
+        rows.extend(listing(library(other), dual=dual))
+        rows.sort(key=lambda row: row[2], reverse=True)
+    return rows
+
+
+def record_name(record, kind):
+    path, name, _, _ = record
+    if path.parent == library(kind):
+        return name
+    source = "普通" if path.parent == library() else "BOSS"
+    return f"【{source}】{name}"
+
+
+def same_revision(doc, snapshot, db):
+    """旧轴可能仍有 kishin 字段。迁移后内容也相同时才视作同一副本。"""
+    if doc == snapshot:
+        return True
+    if not snapshot or any(doc.get(k) != snapshot.get(k) for k in ("name", "updated")):
+        return False
+    try:
+        return decode(deepcopy(doc), None, db) == decode(deepcopy(snapshot), None, db)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def save(doc, db, path=None, folder=LIBRARY):
+    if path is not None and path.parent != folder:
+        raise ValueError("其他轴库的战斗轴请另存到当前轴库")
     validate(doc, db, allow_pending_target=True)
     name = doc["name"].strip()
     if not 1 <= len(name) <= 35:
