@@ -273,3 +273,38 @@ def discard_slot(priority, active, incoming):
     ):
         return worst
     return None
+
+
+def reserve_discard_slot(priority, reserve, incoming):
+    """储备已满时，仅当新卡强于最弱储备卡才返回要弃置的储备卡下标。"""
+    if len(reserve) != 4 or any(i not in catalog() for i in (*reserve, incoming)):
+        raise ValueError("无法确认新卡或四张储备卡，请手动处理")
+    order = ranks(priority)
+    missing_rank = len(order) + 1
+
+    def rank(key):
+        return order.get(key, missing_rank)
+
+    worst_rank = max(rank(key) for key in reserve)
+    incoming_rank = rank(incoming)
+    if incoming_rank > worst_rank:
+        return None
+    slots = [
+        slot for slot, old in enumerate(reserve)
+        if rank(old) == worst_rank
+    ]
+    if incoming_rank == worst_rank:
+        slots = [slot for slot in slots if superior(incoming, reserve[slot])]
+        if not slots:
+            return None
+    # 同级储备卡中优先弃置已被另一张储备卡覆盖的下位卡，其余取最右侧。
+    return max(
+        slots,
+        key=lambda slot: (
+            any(
+                other != slot and superior(reserve[other], reserve[slot])
+                for other in range(4)
+            ),
+            slot,
+        ),
+    )

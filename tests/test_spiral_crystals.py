@@ -7,14 +7,97 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from hbr.settings import Settings, SPIRAL
-from hbr.spiral_cards import boss_swap, catalog, crystal_bonus, discard_slot
-from hbr.spiral_field import Pickup, assist
-from hbr.spiral_field_screen import ACTIVE_X, CENTERS, Scene
+from hbr.spiral_cards import (
+    boss_swap,
+    catalog,
+    crystal_bonus,
+    discard_slot,
+    reserve_discard_slot,
+)
+from hbr.spiral_field import CONFIRM_TITLE_GUARD, Pickup, assist, still_visible
+from hbr.spiral_field_screen import ACTIVE_X, CENTERS, REFRESH_X, Scene
 from hbr.vision import Screen
 
 
 def cards(*numbers):
     return tuple(313000000 + n for n in numbers)
+
+
+class PickupTests(TestCase):
+    def test_discard_unlisted_once_even_with_free_slots(self):
+        offer = Scene("cards", cards(91, 92, 93), (False,) * 3)
+        for active in ((), cards(8), cards(1, 2, 3, 8)):
+            for priority in ([], cards(154)):
+                pickup, send = Pickup(), Mock(return_value=True)
+                pickup.choose(offer, priority, send, active)
+                send.assert_not_called()
+                for _ in range(3):
+                    pickup.choose(offer, priority, send, active)
+                send.assert_called_once()
+                self.assertEqual(send.call_args.args[1], (1175, 67))
+                self.assertTrue(pickup.abandoned)
+                self.assertIsNone(pickup.selected)
+
+    def test_refresh_every_slot_before_selecting_or_discarding(self):
+        for last, point in [(96, (1175, 67)), (154, (CENTERS[2], 320))]:
+            pickup, send = Pickup(), Mock(return_value=True)
+            for i in range(4):
+                batch = cards(94, 95, last)[:i] + cards(91, 92, 93)[i:]
+                offer = Scene("cards", batch, (False,) * i + (True,) * (3 - i))
+                pickup.choose(offer, cards(154), send)
+            self.assertEqual([c.args[1] for c in send.call_args_list],
+                             [(x, 156) for x in REFRESH_X])
+            pickup.choose(offer, cards(154), send)
+            self.assertEqual(send.call_args.args[1], point)
+
+    def test_unknown_is_not_an_unlisted_card(self):
+        pickup, send = Pickup(), Mock(return_value=True)
+        offer = Scene("cards", (*cards(91, 92), None), (False,) * 3)
+        for _ in range(6):
+            pickup.choose(offer, cards(154), send)
+        send.assert_not_called()
+
+    def test_final_activation_retries_while_animation_hides_card_identity(self):
+        pickup = Pickup()
+        pickup.selected = cards(154)[0]
+        pickup.discard_clicks = 2
+        scene = Scene("confirm", (None,))
+        send = Mock(side_effect=[False, True])
+        pickup.confirm(scene, send)
+        self.assertFalse(pickup.confirm_sent)
+        pickup.confirm(scene, send)
+        self.assertTrue(pickup.confirm_sent)
+        self.assertTrue(pickup.activation_requested)
+        self.assertEqual(send.call_args.args[1], (910, 454))
+        self.assertIn("弃置后确认发动 · #154", send.call_args.args[0])
+        pickup.confirm(scene, send)
+        self.assertEqual(send.call_count, 2)
+
+    def test_final_activation_rejects_a_different_confirmed_card(self):
+        pickup = Pickup()
+        pickup.selected = cards(154)[0]
+        pickup.discard_clicks = 2
+        send = Mock(return_value=True)
+        with self.assertRaisesRegex(RuntimeError, "不一致"):
+            pickup.confirm(Scene("confirm", cards(69)), send)
+        send.assert_not_called()
+
+    def test_confirm_guard_ignores_button_animation_but_checks_title(self):
+        rng = np.random.default_rng(17)
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        frame[65:103, 480:800] = rng.integers(0, 256, (38, 320, 3), dtype=np.uint8)
+        frame[426:479, 822:941] = rng.integers(0, 256, (53, 119, 3), dtype=np.uint8)
+        latest = frame.copy()
+        latest[426:479, 822:941] = rng.integers(
+            0, 256, (53, 119, 3), dtype=np.uint8,
+        )
+        driver = SimpleNamespace(
+            log=Mock(),
+            window=Mock(capture=Mock(return_value=latest)),
+            control=SimpleNamespace(version=1),
+        )
+        self.assertTrue(still_visible(driver, 1, frame, CONFIRM_TITLE_GUARD))
+        self.assertFalse(still_visible(driver, 1, frame, (822, 426, 941, 479)))
 
 
 class CrystalTests(TestCase):
@@ -89,6 +172,62 @@ class CrystalTests(TestCase):
                 self.assertEqual(points, [(910, 454), (1210, 100), (360, 454)])
 
 
+class ReserveReplacementTests(TestCase):
+    def test_replace_weakest_only_when_incoming_is_stronger(self):
+        reserve = cards(107, 90, 25, 23)
+        priority = list(cards(24, 107, 90, 25, 23))
+        self.assertEqual(
+            reserve_discard_slot(priority, reserve, cards(24)[0]), 3,
+        )
+        priority = list(cards(107, 90, 25, 23, 24))
+        self.assertIsNone(reserve_discard_slot(priority, reserve, cards(24)[0]))
+        self.assertIsNone(
+            reserve_discard_slot(list(cards(24, 107, 90, 25, 23)), reserve, cards(68)[0])
+        )
+
+    def test_equal_priority_requires_superior_card(self):
+        reserve = cards(107, 90, 25, 23)
+        priority = [
+            cards(107)[0], cards(90)[0], cards(25)[0],
+            [cards(23)[0], cards(24)[0]],
+        ]
+        self.assertEqual(
+            reserve_discard_slot(priority, reserve, cards(24)[0]), 3,
+        )
+        self.assertIsNone(reserve_discard_slot(priority, reserve, cards(68)[0]))
+
+    def test_dominated_reserve_card_is_discarded_first_within_same_rank(self):
+        reserve = cards(107, 90, 23, 24)
+        priority = [
+            cards(68)[0], cards(107)[0], cards(90)[0],
+            [cards(23)[0], cards(24)[0]],
+        ]
+        self.assertEqual(
+            reserve_discard_slot(priority, reserve, cards(68)[0]), 2,
+        )
+
+    def test_pickup_double_clicks_reserve_card_or_declines_new_card(self):
+        reserve = cards(107, 90, 25, 23)
+        priority = list(cards(24, 107, 90, 25, 23))
+        scene = Scene("reserve_replace", reserve, titles=("甲", "乙", "丙", "丁"))
+        pickup, send = Pickup(), Mock(return_value=True)
+        pickup.selected = cards(24)[0]
+        for expected in ("1/2", "2/2"):
+            pickup.discard_reserve(scene, priority, send)
+            self.assertIn(expected, send.call_args.args[0])
+            self.assertEqual(send.call_args.args[1], (ACTIVE_X[3], 380))
+        pickup.discard_reserve(scene, priority, send)
+        self.assertEqual(send.call_count, 2)
+
+        pickup, send = Pickup(), Mock(return_value=True)
+        pickup.selected = cards(24)[0]
+        weak = list(cards(107, 90, 25, 23, 24))
+        pickup.discard_reserve(scene, weak, send)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[1], (1210, 100))
+        self.assertTrue(pickup.reserve_declined)
+
+
 class SingleUseTests(TestCase):
     def play(self, number, priority, *, reserve=True, active=None, mode="NORMAL", once=False):
         cfg = Settings(mode=SPIRAL, spiral_reserve_single_use=reserve,
@@ -133,3 +272,56 @@ class SingleUseTests(TestCase):
         self.assertEqual(self.play(154, cards(154), reserve=False, mode="FULL"), [])
         self.assertEqual(self.play(154, cards(154), reserve=False, mode="FULL", once=True),
                          [(910, 454)])
+
+
+class ConfirmedCardWaitTests(TestCase):
+    def play(self, pages, *, timeout=20, battle_timeout=300):
+        cfg = Settings(
+            mode=SPIRAL, timeout=timeout, battle_timeout=battle_timeout,
+            spiral_card_priority=cards(2),
+        )
+        now = [0]
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        frame[::2] = 255
+        driver = SimpleNamespace(
+            cfg=cfg,
+            control=SimpleNamespace(
+                version=1, wait=lambda *_: None, elapsed=lambda: now[0]
+            ),
+            log=Mock(),
+            window=Mock(),
+        )
+        driver.window.capture.return_value = frame
+
+        def stream(driver, combat=None):
+            for at, _ in pages:
+                now[0] = at
+                yield 1, frame, Screen([], {})
+
+        scenes = [page for _, page in pages]
+        with patch("hbr.spiral_field.frames", side_effect=stream), \
+             patch("hbr.spiral_field.read_scene", side_effect=scenes):
+            return assist(driver, once=True), driver
+
+    def test_confirmed_card_waits_for_long_battle_transition_without_reclick(self):
+        result, driver = self.play([
+            (0, Scene("confirm", cards(2))),
+            (25, Scene("unknown")),
+            (50, Scene("field")),
+        ])
+        self.assertEqual(result, "增益卡处理完成")
+        self.assertEqual(driver.window.click.call_count, 1)
+        self.assertEqual(driver.window.click.call_args.args[0], (910, 454))
+        self.assertTrue(any(
+            "卡片确认已发送" in str(call.args[0]) and "最多等待 300 秒" in str(call.args[0])
+            for call in driver.log.call_args_list
+        ))
+
+    @patch("hbr.spiral_field.save_card_error")
+    def test_confirmed_card_still_stops_after_battle_wait_limit(self, save):
+        with self.assertRaisesRegex(RuntimeError, "已确认卡片.*未重复点击"):
+            self.play([
+                (0, Scene("confirm", cards(2))),
+                (301, Scene("unknown")),
+            ])
+        save.assert_called_once()

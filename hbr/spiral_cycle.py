@@ -1,6 +1,7 @@
 """从主界面进入迷宫。每局核对出击与结算，结束后才记入进度。"""
 
 from .settings import ENERGY_RETREAT, MAX_MULTIPLIER
+from .spiral_bosses import BOSSES
 from .spiral_combat import Combat, battle_kind, fast_route_auto
 from .spiral_entry import Actions, deploy, retreat
 from .spiral_field import assist, enter
@@ -15,10 +16,17 @@ def confirmation(cfg, skills):
     order = cfg.active_order
     for key, doc in order.special.items():
         checked_axis(doc, skills, spiral=True)
+    for key, doc in order.boss_axes.items():
+        checked_axis(doc, skills, spiral=True)
     special = "".join(
         f"{name} · {order.special[k]['name']}\n"
         for k, name in (("dual", "双体 BOSS"), ("gold", "黄金跳虫")) if k in order.special
     )
+    if order.boss_advanced:
+        special += "".join(
+            f"BOSS · {BOSSES[key]['name']} · {doc['name']}\n"
+            for key, doc in order.boss_axes.items()
+        )
     for kind in cfg.spiral_combat:
         profile = cfg.spiral_default(kind)
         if profile.strategy == "战斗轴":
@@ -48,7 +56,8 @@ def confirmation(cfg, skills):
 
 
 class Trip(Combat):
-    def __init__(self, driver, skills, leg):
+    def __init__(self, driver, skills, leg, *, on_battle=None):
+        self.on_battle = on_battle
         self.leg = leg
         self.total = leg.total if leg else driver.cfg.spiral_route.battles
         self.boss = leg.before + 1 if leg and leg.boss else None
@@ -64,6 +73,8 @@ class Trip(Combat):
     def returned_to_field(self):
         if getattr(self, "started", None) is not None:
             self.done += 1
+            if self.on_battle is not None:
+                self.on_battle(self.done)
             self.driver.log(f"已返回迷宫 · 本局 {self.done}/{self.total} 战")
             self.since = self.driver.control.elapsed()
             self.steps = 0
@@ -232,7 +243,12 @@ def execute(driver, skills, progress):
                 strict=leg is not None,
             )
             cfg.spiral_multiplier = str(amount)
-            trip = Trip(driver, skills, leg)
+            # 已结算局数只在撤退确认后推进，第三项是当前局实际战斗数。
+            trip = Trip(
+                driver, skills, leg,
+                on_battle=(lambda done, i=completed: progress((i, route.count, done)))
+                if leg else None,
+            )
             stopped = assist(driver, skills=skills, combat=trip, handle_scene=trip.handle)
             if stopped:
                 return f"{stopped} · 已结算 {completed} 局，本局 {trip.done} 战"

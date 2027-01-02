@@ -11,6 +11,46 @@ import cv2
 import numpy as np
 
 
+class AvatarTests(TestCase):
+    def test_template_and_ambiguous_avatar(self):
+        from hbr import party_data as pd, spiral_rewards as sr
+
+        a, b = np.random.default_rng(1).integers(0, 256, (2, 24, 24, 3), dtype=np.uint8)
+        avatar = cv2.resize(a[1:-1, 1:-1], (68, 68))
+        templates = {"style_A_1": a, "style_B_1": b}
+        with patch.object(sr, "templates", return_value=templates), \
+             patch.object(pd, "face_names", return_value={"A": "甲", "B": "乙"}):
+            self.assertEqual(pd.avatar_character(avatar), "甲")
+            templates["style_B_1"] = a
+            self.assertIsNone(pd.avatar_character(avatar))
+
+    def test_avatar_first_then_skills_and_keep_last_team_on_conflict(self):
+        from hbr import party_data as pd
+        from hbr.catalog import read_json, write_json
+
+        db = {c: dict(character=c, name=c + "技能", passive=False) for c in "甲乙丙丁戊己"}
+        db["球"] = dict(character="光球", name="光球技能", passive=False)
+        avatars = [np.zeros((68, 68, 3), np.uint8)] * 6
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache, active = root / "db.json", root / "current.json"
+            write_json(cache, {"skills": db})
+            for i in range(1, 7):
+                (root / f"scan{i}_default.png").touch()
+            # 第一位只有光球技能，第二位头像不确定，需由技能名判断。
+            names = [s for role in ("光球", "乙", "丙", "丁", "戊", "己")
+                     for s in ("通常攻击", role + "技能")]
+            with patch.object(pd, "TEAMS", root), patch.object(pd, "ACTIVE", active), \
+                 patch.object(pd, "CACHE", cache), patch.object(pd, "read_image", return_value=avatars[0]), \
+                 patch.object(pd, "avatar_character", side_effect=["甲", None, "丙", "丁", "戊", "己", "甲"]), \
+                 patch.object(pd, "scan_title", side_effect=names + ["通常攻击", "乙技能"]):
+                data = pd.assemble(root, "good", [None] * 6, avatars, [1] * 6)
+                self.assertEqual([m["character"] for m in data["members"]], list("甲乙丙丁戊己"))
+                with self.assertRaisesRegex(ValueError, "第 1 位 甲"):
+                    pd.assemble(root, "bad", [None] * 6, avatars, [1] * 6)
+                self.assertEqual(read_json(active)["team"], "good")
+
+
 @skipUnless(sys.platform == "win32", "Windows 游戏窗口")
 class ReadTests(TestCase):
     def test_bright_background(self):
@@ -40,7 +80,7 @@ class ReadTests(TestCase):
         focused[137:139, 1018:1210] = (210, 100, 250)
         self.assertFalse(limiter_focused(focused))
         focused[168:170, 1018:1210] = (210, 100, 250)
-        for x in (613, 807):
+        for x in (593, 613, 787, 807):
             with patch.object(pp, "panel_scores", return_value=(0.92, 0.85, x)):
                 focus = pp.scan_focus(focused)
             self.assertEqual(focus, pp.LIMITER_FOCUS)
@@ -56,6 +96,9 @@ class ReadTests(TestCase):
     def test_weak_cancel(self):
         from hbr.party_read import panel_confirmed
 
+        # Space 确定、追加回合、七濑七海技能页实测值。
+        self.assertTrue(panel_confirmed(0.794, 0.768, 471))
+        self.assertFalse(panel_confirmed(0.794, 0.768, 521))
         for score in (0.76, 0.79):
             self.assertTrue(panel_confirmed(0.89, score, 613))
             self.assertFalse(panel_confirmed(0.89, score, 750))

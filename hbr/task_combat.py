@@ -4,6 +4,7 @@ from copy import deepcopy
 from tkinter import ttk, messagebox
 
 from . import axis_store, party_data
+from .appearance import Canvas
 from .catalog import read_json
 from .settings import (
     BASIC,
@@ -15,7 +16,7 @@ from .settings import (
     SPIRAL_ENERGY_ACTIONS,
     SPIRAL_SUPPLIES,
 )
-from .ui_kit import card, button, frame, label, font, px, TEAL, CARD, PALE, MUTED
+from .ui_kit import BG, card, button, frame, label, font, px, TEAL, CARD, PALE, MUTED
 
 
 def checked_axis(doc, skills, *, spiral=False):
@@ -145,8 +146,27 @@ class TaskCombat:
             app.cfg.last_task_mode if app.cfg.is_spiral else app.cfg.mode
         ) == SKIRMISH
         self.choices = {False: "AUTO", True: "AUTO"}
-        container = card(parent)
-        container.pack(fill="x", pady=(0, px(12)))
+        holder = frame(parent)
+        holder.pack(fill="x", pady=(0, px(12)))
+        # 梦幻螺旋的战斗设置比普通任务高，窗口较矮时会挤掉下方日志。
+        # 将设置区限制为可滚动视口，日志按自身请求高度显示。
+        self.viewport = Canvas(
+            holder, highlightthickness=0, bd=0, bg=BG, height=px(160)
+        )
+        scroll = ttk.Scrollbar(holder, command=self.viewport.yview)
+        scroll.pack(side="right", fill="y")
+        self.viewport.pack(side="left", fill="both", expand=True)
+        self.viewport.config(yscrollcommand=scroll.set)
+        container = card(self.viewport)
+        self.card = container
+        window = self.viewport.create_window((0, 0), window=container, anchor="nw")
+        self.viewport.bind(
+            "<Configure>", lambda e: self.viewport.itemconfig(window, width=e.width)
+        )
+        container.bind(
+            "<Configure>",
+            lambda e: self.viewport.config(scrollregion=self.viewport.bbox("all")),
+        )
         self.spiral = frame(container)
         self.pickers = {
             key: SpiralPicker(self.spiral, app, key, i)
@@ -216,6 +236,17 @@ class TaskCombat:
         self.picker.bind("<<ComboboxSelected>>", self.choose)
         self.note = label(box, "", 9, MUTED)
         self.note.pack(fill="x")
+        self.bind_wheel(self.viewport)
+
+    def bind_wheel(self, widget):
+        def wheel(event):
+            if self.card.winfo_height() > self.viewport.winfo_height():
+                self.viewport.yview_scroll(-1 if event.delta > 0 else 1, "units")
+            return "break"
+
+        widget.bind("<MouseWheel>", wheel, add="+")
+        for child in widget.winfo_children():
+            self.bind_wheel(child)
 
     def reload(self):
         self.records = axis_store.listing()

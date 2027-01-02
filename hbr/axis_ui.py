@@ -12,7 +12,7 @@ from . import axis_store as store
 from .appearance import Button, Canvas, Checkbutton, Listbox
 from . import party_data
 from .axis_special import KAREN_FORMS, can_change, changes_portrait, form_label
-from .settings import INPUT_MODES, RESTORE, SPIRAL, SPIRAL_BATTLES
+from .settings import AXIS_INPUTS, INPUT_MODES, RESTORE, SPIRAL, SPIRAL_BATTLES
 from .task_combat import checked_axis
 from .catalog import read_json, write_json
 from .ui_kit import (
@@ -29,7 +29,10 @@ from .ui_kit import (
     TEXT,
     BG,
     RED,
+    Tooltip,
 )
+
+AXIS_GLOBAL_HINT = "只使用键盘，更加稳定，但需要保持前台"
 
 
 def clear(parent):
@@ -127,6 +130,22 @@ class AxisEditor:
         label(sidebar, "测试输入方式", 9, "#B6C6D5").pack(
             side="bottom", fill="x", pady=(px(9), px(3))
         )
+        self.axis_input = ttk.Combobox(
+            sidebar, textvariable=app.vars["axis_input"], values=AXIS_INPUTS,
+            state="readonly", font=font(10), width=12,
+        )
+        self.axis_input.pack(side="bottom", fill="x")
+        app.vars["axis_input"].trace_add("write", self.refresh_trial_mode)
+        self.refresh_trial_mode()
+        hint_row = frame(sidebar, NAVY)
+        hint_row.pack(side="bottom", fill="x", pady=(px(6), px(3)))
+        label(hint_row, "战斗轴执行 · 全局", 9, "#B6C6D5").pack(side="left")
+        hint = label(
+            hint_row, "？", 9, "#91DACA", True,
+            cursor="question_arrow", takefocus=False,
+        )
+        hint.pack(side="left", padx=(px(3), 0))
+        Tooltip(hint, AXIS_GLOBAL_HINT)
         self.listing = Listbox(
             sidebar,
             bd=0,
@@ -145,6 +164,10 @@ class AxisEditor:
         self.body = frame(parent, CARD, padx=px(15), pady=px(12))
         self.body.pack(fill="both", expand=True)
         self.new()
+
+    def refresh_trial_mode(self, *_):
+        follows = self.app.vars["axis_input"].get() == AXIS_INPUTS[0]
+        self.trial_picker.config(state="readonly" if follows and not self.app.control else "disabled")
 
     @property
     def db(self):
@@ -212,7 +235,7 @@ class AxisEditor:
         def report(msg):
             app.jobs.put((app.log, msg))
             if "站位已复原" in msg:
-                app.jobs.put((app.status.set, "正在核对技能"))
+                app.jobs.put((app.status.set, "正在核对头像和技能"))
             elif "可见行" in msg:
                 app.jobs.put((app.status.set, "正在读取队伍"))
 
@@ -224,7 +247,9 @@ class AxisEditor:
             )
             if isinstance(result, str):
                 return app.fail(result + "\n上次完整队伍已保留。请核对站位与技能形态。")
-            if self.doc["team"]["members"]:
+            if store.same_team(self.doc["team"], result):
+                app.log("读取完成，队伍与当前轴匹配，技能顺序变化不影响执行")
+            elif self.doc["team"]["members"]:
                 messagebox.showinfo(
                     "读取完成",
                     "站位已复原。新建战斗轴后点「载入上次读取」可使用本次队伍，当前轴保持不变。",
@@ -457,6 +482,7 @@ class AxisEditor:
         )
         self.populate()
         self.render()
+        self.canvas.yview_moveto(0)
 
     def preview(self, n, event):
         m = store.member(self.doc, n)
@@ -467,8 +493,7 @@ class AxisEditor:
         popup.add_separator()
         for item in m["skills"]:
             popup.add_command(
-                label=f"{item['index']:02}   "
-                + "  ⇄  ".join(f["name"] for f in item["forms"])
+                label="  ⇄  ".join(f["name"] for f in item["forms"])
             )
         popup.tk_popup(event.x_root, event.y_root)
 
@@ -656,13 +681,13 @@ class AxisEditor:
             p.add_separator()
             for v in person["skills"]:
                 for j, f in enumerate(v["forms"]):
-                    sid, name = v["skill"], f["name"]
-                    title = (f"{v['index']:02}   " if not j else "    ⇄  ") + name
+                    name = f["name"]
+                    title = ("    ⇄  " if j else "") + name
                     if changes_portrait(person) and name in KAREN_FORMS:
                         title += f"  · 自动切至{KAREN_FORMS[name]}"
                     p.add_command(
                         label=title,
-                        command=lambda s=sid, t=name: self.pick(row, actor, s, t),
+                        command=lambda t=name: self.pick(row, actor, t),
                     )
             if any(v["actor"] == actor for v in row["moves"][1:]):
                 p.add_separator()
@@ -686,8 +711,8 @@ class AxisEditor:
         self.changed()
         self.render()
 
-    def pick(self, row, actor, *args):
-        store.set_move(row, actor, *args)
+    def pick(self, row, actor, name="", target=0):
+        store.set_move(row, actor, name=name, target=target)
         self.changed()
         self.render()
 
@@ -723,14 +748,14 @@ class AxisEditor:
         box.bind("<MouseWheel>", lambda e: "break")
 
     def target_field(self, cell, row, move, actor):
+        kind = ""
+        if move:
+            item = store.named_skill(store.member(self.doc, actor), move["name"])
+            kind = self.db[item["skill"]]["target_type"]
         enemy = self.doc.get("dual") and (
-            self.db[move["skill"]]["target_type"] == "Single" if move else store.is_default(row, actor)
+            kind == "Single" if move else store.is_default(row, actor)
         )
-        slots = (
-            store.target_slots(self.db[move["skill"]]["target_type"], move["actor"])
-            if move
-            else ()
-        )
+        slots = store.target_slots(kind, actor)
         if not slots and not enemy:
             return
         field = frame(cell)
@@ -768,13 +793,14 @@ class AxisEditor:
         def choose(event):
             index = event.widget.current()
             if index >= 0 and ids[index] != move["target"]:
-                self.pick(row, move["actor"], move["skill"], move["name"], ids[index])
+                self.pick(row, move["actor"], move["name"], ids[index])
 
         box.bind("<<ComboboxSelected>>", choose)
 
     def render(self):
         if self.doc is None:
             return
+        scroll_top = self.canvas.yview()[0]
         turns = self.doc["turns"]
         pending = store.sync_od(turns, repair=True)
         self.counter.config(text=f"回合编排   /   {len(turns)} 行")
@@ -863,6 +889,10 @@ class AxisEditor:
                 text=f"下一非追加行将自动接续 {pending}，排完后可启用。",
                 fg=MUTED,
             )
+        # 重建行控件时 Canvas 会因临时清空内容把视口推向顶部；恢复编辑前的位置。
+        self.canvas.update_idletasks()
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        self.canvas.yview_moveto(scroll_top)
 
     def persist(self, name, path):
         # 先保存独立副本，失败或取消都不会改写当前文档的身份。

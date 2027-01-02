@@ -34,16 +34,20 @@ def panel_scores(frame):
     return header, cancel, 420 + dx
 
 
-CONTROL_CANCEL_X = (613, 807)
+# 确定键显示为 Space 时，底栏比 Enter 布局左移约 20 像素。
+CONTROL_CANCEL_X = (593, 613, 787, 807)
+CANCEL_X = (471, 491, 665, 685, *CONTROL_CANCEL_X)
 
 
 def panel_confirmed(header, cancel, x):
     if header > 0.72 and cancel > 0.80:
         return True
-    # 底栏半透明。仅当一个按钮匹配度高且「取消」位于已知布局时容忍另一个分数略低。
+    # 底栏半透明。仅在「取消」位于已知布局时，允许两个按钮的匹配度互相补充。
     return (
-        ((header >= 0.82 and cancel >= 0.74) or (header >= 0.70 and cancel >= 0.85))
-        and any(abs(x - anchor) <= 6 for anchor in (491, 685, *CONTROL_CANCEL_X))
+        ((header >= 0.82 and cancel >= 0.74)
+         or (header >= 0.78 and cancel >= 0.76)
+         or (header >= 0.70 and cancel >= 0.85))
+        and any(abs(x - anchor) <= 6 for anchor in CANCEL_X)
     )
 
 

@@ -3,12 +3,12 @@
 from datetime import datetime
 from uuid import uuid4
 from copy import deepcopy
-from .catalog import ROOT, read_json, write_json
+from .catalog import USER_ROOT, read_json, write_json
 from .settings import Action, validate_axis
 from .skill_elements import display_names
 from .axis_special import can_change, changes_portrait, is_tezuka
 
-LIBRARY = ROOT / "axes"
+LIBRARY = USER_ROOT / "axes"
 MAX_SIDE_USES = 99
 
 
@@ -173,10 +173,16 @@ def member(doc, n):
     return doc["team"]["members"][n - 1]
 
 
-def choices(person):
-    for item in person["skills"]:
-        for form in item["forms"]:
-            yield item["skill"], form["name"]
+def named_skill(person, name):
+    """仅在该角色的技能中按完整显示名查找，保留同名形态的属性后缀。"""
+    matches = [
+        item for item in person["skills"]
+        for form in item["forms"] if form["name"] == name
+    ]
+    if len(matches) != 1:
+        reason = "技能名称重复" if matches else "未找到技能"
+        raise ValueError(f"{person['character']} · {reason}「{name}」，请核对技能列表")
+    return matches[0]
 
 
 def change_actor(doc, index, pos, n):
@@ -231,8 +237,9 @@ def set_move(row, n, sid="", name="", target=0):
     old = next(
         (i for i, v in enumerate(row["moves"]) if v["actor"] == n), len(row["moves"])
     )
+    # 兼容旧调用的 sid 参数，行动只绑定完整技能名。
     row["moves"][old : old + 1] = (
-        [dict(actor=n, skill=sid, name=name, target=target)] if sid else []
+        [dict(actor=n, name=name, target=target)] if name else []
     )
 
 
@@ -254,6 +261,10 @@ def validate(doc, db, *, allow_pending_target=False):
     members = doc["team"]["members"]
     if members and [m["slot"] for m in members] != list(range(1, 7)):
         raise ValueError("队伍站位不完整")
+    # 行号只属于采集记录。轴的队伍快照保留资料库与标题截图引用。
+    for person in members:
+        for item in person["skills"]:
+            item.pop("index", None)
     for turn, (row, _) in enumerate(zip(doc["turns"], turn_options(doc["turns"])), 1):
         front = row["front"]
         selected = [n for n in front if n]
@@ -314,17 +325,16 @@ def validate(doc, db, *, allow_pending_target=False):
         if len(seen) != len(defaults) or not seen.issubset(selected):
             raise ValueError(f"第 {turn} 行默认行动有误")
         for m in row["moves"]:
-            actor, sid, target = m["actor"], m["skill"], m["target"]
+            actor, target = m["actor"], m["target"]
             if actor not in selected or actor in seen:
                 raise ValueError(f"T{turn} 行动角色不在前排或重复")
             seen.add(actor)
             person = member(doc, actor)
-            if (
-                (sid, m["name"]) not in choices(person)
-                or sid not in db
-                or db[sid]["passive"]
-            ):
+            sid = named_skill(person, m["name"])["skill"]
+            if sid not in db or db[sid]["passive"]:
                 raise ValueError(f"T{turn} 的技能与读取结果不匹配")
+            m.pop("skill", None)  # 旧轴的动作可能带有资料库编号。
+            m.pop("index", None)
             skill = db[sid]
             if str(actor) in targets and skill["target_type"] != "Single":
                 raise ValueError(f"第 {turn} 行只有单体攻击能指定敌方目标")
@@ -454,15 +464,12 @@ def save(doc, db, path=None, folder=LIBRARY):
 
 def same_team(a, b):
     def skill_key(item):
-        # 异属性形态可能从任意一面开始采集。技能所在行仍必须相同。
-        names = [form["name"] for form in item["forms"]]
-        if all(form.get("element") for form in item["forms"]):
-            names.sort()
-        return item["skill"], names
+        # 保留形态分组，忽略技能顺序和采集时朝上的形态。
+        return sorted(form["name"] for form in item["forms"])
 
     def identity(team):
         return [
-            (m["character"], m["default"], [skill_key(s) for s in m["skills"]])
+            (m["slot"], m["character"], m["default"], sorted(map(skill_key, m["skills"])))
             for m in team["members"]
         ]
 

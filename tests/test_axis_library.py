@@ -55,6 +55,25 @@ class AxisLibraryTests(TestCase):
         self.assertEqual(copy.parent, store.library())
         self.assertEqual(self.boss.read_bytes(), original)
 
+    def test_dual_empty_hint_explains_missing_dual_flag(self):
+        from hbr.spiral_order_ui import OrderEditor
+
+        hint = Mock()
+        editor = SimpleNamespace(
+            special_boxes={
+                "dual": SimpleNamespace(docs=[None]),
+                "gold": SimpleNamespace(docs=[None, object()]),
+            },
+            special_hint=hint,
+        )
+        with patch.object(store, "available", return_value=[1, 2]) as available:
+            OrderEditor.update_special_hints(editor)
+        available.assert_called_once_with("boss", dual=False)
+        text = hint.config.call_args.kwargs["text"]
+        self.assertIn("现有 2 条可用 BOSS 轴均未勾选「双体」", text)
+        self.assertIn("勾选「双体 · 左 1 / 右 2」后保存", text)
+        self.assertNotIn("黄金跳虫", text)
+
     @skipUnless(sys.platform == "win32", "Windows 编辑器")
     def test_dual_selection_keeps_only_distinct_snapshots(self):
         from hbr.spiral_order_ui import OrderEditor

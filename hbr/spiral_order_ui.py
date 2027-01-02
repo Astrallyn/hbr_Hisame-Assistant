@@ -8,6 +8,7 @@ from . import axis_store
 from .appearance import Checkbutton
 from .axis_ui import compact
 from .settings import SPIRAL_BATTLES
+from .spiral_bosses import BOSSES
 from .spiral_cards import catalog, search
 from .spiral_order import GROUPS
 from .task_combat import load_record
@@ -27,6 +28,7 @@ class QueuePane:
     def __init__(self, parent, order, rules):
         self.order, self.rules = order, rules
         self.box = box = card(parent)
+        box.config(pady=px(10))
         box.grid(
             row=0,
             column=int(rules),
@@ -45,7 +47,7 @@ class QueuePane:
             if rules
             else "启动轴只走一遍，之后重复循环轴。BOSS 轴独立轮换。"
         )
-        label(box, text, 9, MUTED).pack(fill="x", pady=px(5))
+        label(box, text, 9, MUTED).pack(fill="x", pady=px(4))
         line = frame(box)
         line.pack(fill="x")
         names = SPIRAL_BATTLES if rules else GROUPS
@@ -261,8 +263,10 @@ class OrderEditor:
         self.app = app
         self.plan = deepcopy(app.cfg.spiral_order)
         self.enabled = tk.BooleanVar(value=self.plan.enabled)
+        toolbar = frame(parent)
+        toolbar.pack(fill="x", pady=(0, px(2)))
         self.toggle = Checkbutton(
-            parent,
+            toolbar,
             text="启用战斗顺序与切轴",
             variable=self.enabled,
             command=lambda: self.change(activate_mob=True),
@@ -273,18 +277,15 @@ class OrderEditor:
             activebackground=CARD,
             activeforeground=TEAL,
         )
-        self.toggle.pack(anchor="w", pady=(0, px(6)))
-        special = frame(parent, CARD, padx=px(10), pady=px(8))
-        special.pack(fill="x", pady=(0, px(7)))
-        self.special_boxes = {}
-        for key, title in (("dual", "双体 BOSS"), ("gold", "黄金跳虫")):
-            label(special, title, 10, TEAL, True).pack(side="left", padx=px(7))
-            box = self.special_boxes[key] = combo(special, width=19)
-            box.pack(side="left", fill="x", expand=True)
-            box.configure(postcommand=lambda k=key: self.refresh_special(k))
-            box.bind("<<ComboboxSelected>>", lambda e, k=key: self.choose_special(k))
-            self.refresh_special(key)
-        label(special, "  专用轴独立生效，不占轮换场次", 9, MUTED).pack(side="right")
+        self.toggle.pack(side="left")
+        self.special_button = compact(
+            toolbar, "专用战斗轴…", self.open_special, "secondary"
+        )
+        self.special_button.pack(side="right")
+        self.special_summary = label(toolbar, "", 9, MUTED)
+        self.special_summary.pack(side="left", fill="x", expand=True, padx=px(14))
+        self.build_special_window()
+        self.update_special_summary()
         panes = frame(parent)
         panes.pack(fill="both", expand=True)
         panes.rowconfigure(0, weight=1)
@@ -292,6 +293,151 @@ class OrderEditor:
             panes.columnconfigure(i, uniform="panes", weight=1)
         self.sequence = QueuePane(panes, self, False)
         self.rules = QueuePane(panes, self, True)
+
+    def build_special_window(self):
+        win = self.window = tk.Toplevel(self.app.root)
+        win.wallpaper = False
+        win.title("梦幻螺旋 · 专用战斗轴")
+        win.transient(self.app.root)
+        win.minsize(px(800), px(420))
+        win.geometry(f"{px(900)}x{px(480)}")
+        win.protocol("WM_DELETE_WINDOW", win.withdraw)
+        win.bind("<Escape>", lambda _: win.withdraw())
+        body = frame(win, CARD, padx=px(20), pady=px(16))
+        body.pack(fill="both", expand=True)
+        head = frame(body)
+        head.pack(fill="x")
+        label(head, "专用战斗轴", 14, bold=True).pack(side="left")
+        compact(head, "关闭", win.withdraw, "secondary").pack(side="right")
+        label(
+            body,
+            "这里的轴用于覆盖常规轮换，不占 BOSS 轮换场次。未指定时继续使用"
+            "主界面「每场战斗顺序 → BOSS 轴」或对应的默认战斗方式。",
+            9,
+            MUTED,
+            justify="left",
+            wraplength=px(900),
+        ).pack(fill="x", pady=(px(6), px(14)))
+        label(body, "通用专用轴", 11, TEAL, True).pack(fill="x")
+        label(
+            body,
+            "双体 BOSS 和黄金跳虫未命中按 BOSS 覆盖时使用；留空则沿用原设置。",
+            9,
+            MUTED,
+        ).pack(fill="x", pady=(px(2), px(6)))
+        special_row = frame(body)
+        special_row.pack(fill="x")
+        self.special_boxes = {}
+        for key, title in (("dual", "双体 BOSS"), ("gold", "黄金跳虫")):
+            label(special_row, title, 10, TEAL, True).pack(side="left", padx=px(7))
+            box = self.special_boxes[key] = combo(special_row, width=19)
+            box.pack(side="left", fill="x", expand=True)
+            box.configure(postcommand=lambda k=key: self.refresh_special(k))
+            box.bind("<<ComboboxSelected>>", lambda e, k=key: self.choose_special(k))
+            self.refresh_special(key)
+        self.special_hint = label(
+            body, "", 9, MUTED, justify="left", wraplength=px(850)
+        )
+        self.special_hint.pack(fill="x", pady=(px(4), 0))
+        self.update_special_hints()
+        advanced = frame(body)
+        advanced.pack(fill="x", pady=(px(16), 0))
+        self.boss_advanced = tk.BooleanVar(value=self.plan.boss_advanced)
+        Checkbutton(
+            advanced,
+            text="启用按 BOSS 自定义轴（优先）",
+            variable=self.boss_advanced,
+            command=self.toggle_boss_advanced,
+            font=font(9, True),
+            bg=CARD,
+            fg=TEAL,
+            selectcolor=CARD,
+            activebackground=CARD,
+            activeforeground=TEAL,
+        ).pack(anchor="w", pady=(px(5), 0))
+        label(
+            advanced,
+            "识别到对应 BOSS 时优先于通用专用轴和常规轮换；选择「沿用默认」即不覆盖。",
+            9,
+            MUTED,
+        ).pack(fill="x", pady=(px(3), px(5)))
+        self.boss_panel = frame(advanced, CARD)
+        self.boss_panel.columnconfigure(0, uniform="boss", weight=1)
+        self.boss_panel.columnconfigure(1, uniform="boss", weight=1)
+        self.boss_boxes = {}
+        for index, (key, spec) in enumerate(BOSSES.items()):
+            cell = frame(self.boss_panel, CARD)
+            cell.grid(
+                row=index // 2, column=index % 2, sticky="ew",
+                padx=(0, px(8)) if index % 2 == 0 else (px(4), 0), pady=px(2),
+            )
+            cell.columnconfigure(1, weight=1)
+            title = spec["name"] + (" · 双体" if spec["dual"] else "")
+            label(cell, title, 9, TEAL, True).pack(side="left", padx=(0, px(4)))
+            box = self.boss_boxes[key] = combo(cell, width=16)
+            box.pack(side="left", fill="x", expand=True)
+            box.configure(postcommand=lambda k=key: self.refresh_boss(k))
+            box.bind("<<ComboboxSelected>>", lambda e, k=key: self.choose_boss(k))
+            self.refresh_boss(key)
+        self.update_boss_panel()
+        foot = frame(body)
+        foot.pack(side="bottom", fill="x", pady=(px(10), 0))
+        label(
+            foot,
+            "修改写入当前草稿；返回主界面后点击「保存配置」生效。",
+            9,
+            MUTED,
+        ).pack(side="left")
+        compact(foot, "完成", win.withdraw, "primary").pack(side="right")
+        win.withdraw()
+
+    def open_special(self):
+        self.refresh_special_controls()
+        self.window.deiconify()
+        self.window.lift()
+
+    def refresh_special_controls(self):
+        for key in self.special_boxes:
+            self.refresh_special(key)
+        for key in self.boss_boxes:
+            self.refresh_boss(key)
+        self.update_boss_panel()
+
+    def update_special_summary(self):
+        plan = self.plan
+        parts = []
+        if plan.special:
+            parts.append(f"通用专用轴 {len(plan.special)} 个")
+        if plan.boss_advanced:
+            parts.append(
+                f"BOSS 覆盖 {len(plan.boss_axes)} 个生效"
+                if plan.boss_axes
+                else "BOSS 覆盖已开启"
+            )
+        elif plan.boss_axes:
+            parts.append(f"BOSS 覆盖 {len(plan.boss_axes)} 个已暂停")
+        self.special_summary.config(
+            text="专用轴：" + (" · ".join(parts) if parts else "全部沿用常规轮换")
+        )
+
+    def update_special_hints(self):
+        hints = []
+        if len(self.special_boxes["dual"].docs) <= 1:
+            count = len(axis_store.available("boss", dual=False))
+            if count:
+                hints.append(
+                    f"双体 BOSS 暂无可选轴：现有 {count} 条可用 BOSS 轴均未勾选「双体」，"
+                    "普通单体轴不会出现在这里。请到「关底 BOSS」页编辑并勾选"
+                    "「双体 · 左 1 / 右 2」后保存。"
+                )
+            else:
+                hints.append(
+                    "双体 BOSS 暂无可选轴：请到「关底 BOSS」页新建或编辑轴，"
+                    "勾选「双体 · 左 1 / 右 2」后保存。"
+                )
+        if len(self.special_boxes["gold"].docs) <= 1:
+            hints.append("黄金跳虫暂无可选轴：请到「道中小怪」页保存战斗轴。")
+        self.special_hint.config(text="\n".join(hints))
 
     def refresh_special(self, key):
         box = self.special_boxes[key]
@@ -316,6 +462,10 @@ class OrderEditor:
         box.docs = docs
         box["values"] = choices
         box.current(selected)
+        if hasattr(self, "special_summary"):
+            self.update_special_summary()
+        if hasattr(self, "special_hint"):
+            self.update_special_hints()
 
     def choose_special(self, key):
         box = self.special_boxes[key]
@@ -331,6 +481,65 @@ class OrderEditor:
         except (KeyError, TypeError, ValueError) as exc:
             messagebox.showwarning("专用战斗轴", str(exc), parent=box)
             self.refresh_special(key)
+        self.update_special_summary()
+        self.app.update_summary()
+
+    def toggle_boss_advanced(self):
+        self.plan.boss_advanced = self.boss_advanced.get()
+        self.update_boss_panel()
+        self.update_special_summary()
+        self.app.update_summary()
+
+    def update_boss_panel(self):
+        if self.plan.boss_advanced:
+            if not self.boss_panel.winfo_manager():
+                self.boss_panel.pack(fill="x", pady=(px(4), 0))
+        else:
+            self.boss_panel.pack_forget()
+
+    def refresh_boss(self, key):
+        box = self.boss_boxes[key]
+        spec = BOSSES[key]
+        current = self.plan.boss_axes.get(key)
+        choices, docs = ["沿用默认"], [None]
+        selected = 0
+        for record in axis_store.available("boss", dual=spec["dual"]):
+            try:
+                doc = load_record(record)
+            except (OSError, KeyError, ValueError, TypeError):
+                continue
+            if not selected and axis_store.same_revision(
+                doc, current, self.app.data["skills"]
+            ):
+                selected = len(docs)
+            docs.append(doc)
+            choices.append(axis_store.record_name(record, "boss"))
+        if current and not selected:
+            docs.insert(1, current)
+            choices.insert(1, current["name"] + "（已保存副本）")
+            selected = 1
+        box.docs = docs
+        box["values"] = choices
+        box.current(selected)
+
+    def choose_boss(self, key):
+        box = self.boss_boxes[key]
+        if self.app.control or self.app.confirming or box.current() < 0:
+            return self.refresh_boss(key)
+        spec = BOSSES[key]
+        doc = box.docs[box.current()]
+        try:
+            if doc:
+                if bool(doc.get("dual")) != spec["dual"]:
+                    raise ValueError("该 BOSS 的战斗轴类型不匹配")
+                axis_store.executable(doc, self.app.data["skills"])
+                self.plan.boss_axes[key] = deepcopy(doc)
+            else:
+                self.plan.boss_axes.pop(key, None)
+        except (KeyError, TypeError, ValueError) as exc:
+            messagebox.showwarning("BOSS 专用战斗轴", str(exc), parent=box)
+            self.refresh_boss(key)
+        self.update_special_summary()
         self.app.update_summary()
 
     def change(self, activate_mob=False):
@@ -343,7 +552,7 @@ class OrderEditor:
         self.app.update_summary()
 
     def show(self):
-        for key in self.special_boxes:
-            self.refresh_special(key)
+        self.refresh_special_controls()
+        self.update_special_summary()
         self.sequence.reload()
         self.rules.reload()

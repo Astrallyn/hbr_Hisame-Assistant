@@ -8,12 +8,18 @@ from pathlib import Path
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
-# 便携版的轴库、读队结果和配置随 EXE 一同移动，不依赖启动时的工作目录。
+if __package__:
+    from . import PROFILE_DIR
+else:
+    PROFILE_DIR = None  # 支持单独运行 catalog.py 同步数据库。
+
+# 程序资源与个人记录分开定位，均不依赖启动时的工作目录。
 ROOT = (
     Path(sys.executable).resolve().parent / "助手数据"
     if getattr(sys, "frozen", False)
     else Path(__file__).resolve().parent.parent
 )
+USER_ROOT = PROFILE_DIR or ROOT
 CACHE = ROOT / "data/catalog.json"
 SOURCE = "https://master.hbr.quest/v1/cn/"
 TABLES = ("characters", "styles", "skills")

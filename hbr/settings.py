@@ -1,12 +1,12 @@
 from copy import deepcopy
 from dataclasses import dataclass, field, asdict, replace
 from datetime import datetime
-from .catalog import ROOT, read_json, write_json
+from .catalog import ROOT, USER_ROOT, read_json, write_json
 from .spiral_cards import validate_priority
 from .spiral_order import SpiralOrder
 from .spiral_route import Route
 
-CONFIG = ROOT / "settings.json"
+CONFIG = USER_ROOT / "settings.json"
 # 关卡分组按国服光球顺序预填，可通过 orbs.json 独立修订。
 ORBS = read_json(ROOT / "orbs.json")
 SKIRMISH = "遭遇战刷战斗次数"
@@ -33,6 +33,14 @@ SKIRMISH_STRATEGIES = (*STRATEGIES, BASIC)
 ENHANCED = "增强后台消息"
 RESTORE = "后台点击复位"
 INPUT_MODES = ("后台消息", "前台鼠标", ENHANCED, RESTORE)
+AXIS_KEYS = {
+    "前台键盘 · Enter": "Enter", "前台键盘 · Space": "Space",
+}
+LEGACY_AXIS_KEYS = {
+    "后台键盘 · Enter": "前台键盘 · Enter",
+    "后台键盘 · Space": "前台键盘 · Space",
+}
+AXIS_INPUTS = ("跟随输入方式", *AXIS_KEYS)
 INPUT_NOTES = {
     INPUT_MODES[0]: "后台不移动鼠标。本机先前未响应普通后台消息。",
     INPUT_MODES[1]: "前台模式会移动鼠标，切走游戏即停止。实机会消耗资源。",
@@ -109,6 +117,7 @@ class Settings:
     stop_key: str = "F10"
     axis: list[Action] = field(default_factory=list)
     input_mode: str = INPUT_MODES[0]
+    axis_input: str = AXIS_INPUTS[0]
     axis_doc: dict | None = None
     loop_mode: str = BY_COUNT
     duration_minutes: int = 30
@@ -221,6 +230,27 @@ class Settings:
         return self.multiplier.strip().casefold() == MAX_MULTIPLIER
 
     @property
+    def axis_key(self):
+        return AXIS_KEYS.get(self.axis_input)
+
+    @property
+    def keyboard_only(self):
+        return self.mode == MODES[2] and self.strategy == "战斗轴" and bool(self.axis_key)
+
+    @property
+    def foreground_keys(self):
+        return self.axis_input in AXIS_KEYS
+
+    @property
+    def axis_note(self):
+        if self.foreground_keys:
+            return (
+                "发键前会请求切回游戏并使用前台扫描码；助手在前台时可自动切换，"
+                "否则请按提示手动切回。请保持游戏非最小化。"
+            )
+        return "仅向前台游戏发送按键。请保持游戏在前台，并核对确定键设置。"
+
+    @property
     def use_mouse(self):
         return self.input_mode == INPUT_MODES[1]
 
@@ -237,6 +267,8 @@ class Settings:
         return self.use_mouse or self.enhanced
 
     def validate(self, skills):
+        if self.axis_input not in AXIS_INPUTS:
+            raise ValueError("未知战斗轴执行方式")
         if self.input_mode not in INPUT_MODES:
             raise ValueError("未知输入方式")
         choices = SKIRMISH_STRATEGIES if self.is_skirmish else STRATEGIES
@@ -316,6 +348,8 @@ class Settings:
         if self.strategy == "战斗轴" and self.axis_doc is not None:
             from .axis_store import executable
             executable(self.axis_doc, skills)
+        elif self.strategy == "战斗轴" and self.axis_key:
+            raise ValueError("纯键盘需要在战斗轴页面载入完整队伍并启用战斗轴")
         elif self.strategy == "战斗轴" and not self.axis:
             raise ValueError("尚未编排战斗轴，可切换到 AUTO")
         return self
@@ -342,6 +376,8 @@ class Settings:
         if not CONFIG.exists():
             return cls()
         data = read_json(CONFIG)
+        if data.get("axis_input") in LEGACY_AXIS_KEYS:
+            data["axis_input"] = LEGACY_AXIS_KEYS[data["axis_input"]]
         data["axis"] = [Action(**a) for a in data.pop("axis", [])]
         profiles = data.get("spiral_combat", {})
         data["spiral_order"] = SpiralOrder(**data.get("spiral_order", {}))

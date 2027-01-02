@@ -113,14 +113,15 @@ class Live:
     ):
         self.cfg, self.control, self.log = cfg, control, log
         if window is None:
-            if cfg.guarded_clicks:
+            if cfg.keyboard_only or cfg.guarded_clicks:
 
                 def interrupted():
                     if control.stop.is_set():
                         raise Stopped
                     return control.pause.is_set()
 
-                if cfg.use_mouse:
+                use_foreground = not cfg.foreground_keys if cfg.keyboard_only else cfg.use_mouse
+                if use_foreground:
                     from .foreground import ForegroundWindow
 
                     window = ForegroundWindow(cfg.title, interrupted)
@@ -129,9 +130,11 @@ class Live:
                     from .background import BackgroundWindow
 
                     window = BackgroundWindow(
-                        cfg.title, interrupted, restore=cfg.restore_cursor
+                        cfg.title, interrupted,
+                        restore=cfg.foreground_keys if cfg.keyboard_only else cfg.restore_cursor,
                     )
-                    log(f"已绑定 {cfg.title} · {cfg.input_mode} · 禁止回退到桌面点击")
+                    mode = cfg.axis_input if cfg.keyboard_only else cfg.input_mode
+                    log(f"已绑定 {cfg.title} · {mode} · 禁止回退到桌面点击")
             else:
                 from .window import GameWindow
 

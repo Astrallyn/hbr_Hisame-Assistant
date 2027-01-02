@@ -285,6 +285,10 @@ def read_scene(frame, screen, *, auto_cards=False, track_active=False):
         if auto_cards and not track_active:
             return Scene("auto_cards")
         return card_scene("replace", ACTIVE_X, 63)
+    if near("储备已满请选择要弃置的卡片", 640, 149, dx=90):
+        if auto_cards and not track_active:
+            return Scene("auto_cards")
+        return card_scene("reserve_replace", ACTIVE_X, 63)
     if near("请选择要获取的卡片", 640, 86):
         if auto_cards and not track_active:
             return Scene("auto_cards")

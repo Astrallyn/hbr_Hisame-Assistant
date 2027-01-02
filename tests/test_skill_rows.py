@@ -91,7 +91,7 @@ class SkillRowsTests(TestCase):
         for centers, point in (((320,), (710, 318)), ((258, 382), (690, 379))):
             with self.subTest(centers=centers):
                 frame = self.make_panel(centers)
-                live = Mock(order=(1, 2, 3, 4, 5, 6))
+                live = Mock(order=(1, 2, 3, 4, 5, 6), confirm_key=None)
                 live.action_panel.return_value = live.capture.return_value = frame
                 live.images = Mock(spec=BattleImages)
                 live.images.order.return_value = live.order

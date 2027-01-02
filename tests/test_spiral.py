@@ -36,11 +36,35 @@ class AxisTests(TestCase):
     def test_kishin_and_skill(self):
         axis_store.set_move(self.row, 2, "46041403", "凌空铁锤")
         steps = axis_store.executable(self.doc, self.db)
-        self.assertEqual([s.kind for s in steps], ["ready", "change", "skill", "attack"])
+        self.assertEqual(
+            [s.kind for s in steps],
+            ["ready", "change", "skill", "default", "default", "attack"],
+        )
         self.assertIn("鬼神化", steps[1].label)
         self.assertEqual(self.row["changes"], [2])
         self.assertNotIn("kishin", self.row)
         self.assertEqual([s.actor for s in steps[1:3]], [2, 2])
+        self.assertEqual([s.actor for s in steps[3:5]], [1, 3])
+        self.assertTrue(all("通常攻击" in s.label for s in steps[3:5]))
+
+    def test_every_default_action_is_explicit_before_attack(self):
+        self.row.pop("kishin", None)
+        self.doc["dual"] = True
+        for actor in (1, 2, 3):
+            axis_store.select_default(self.row, actor)
+        self.row["enemies"] = {"1": 2}
+        self.row["limiters"] = {"3": True}
+        steps = axis_store.executable(self.doc, self.db)
+        self.assertEqual(
+            [s.kind for s in steps],
+            ["ready", "default", "default", "default", "attack"],
+        )
+        defaults = steps[1:4]
+        self.assertEqual([s.actor for s in defaults], [1, 2, 3])
+        self.assertEqual((defaults[0].enemy, defaults[0].limiter), (2, None))
+        self.assertEqual((defaults[1].enemy, defaults[1].limiter), (0, None))
+        self.assertEqual((defaults[2].enemy, defaults[2].limiter), (0, True))
+        self.assertTrue(all("通常攻击" in s.label for s in defaults))
 
     def test_kishin_and_default_or_swap(self):
         axis_store.select_default(self.row, 2)
@@ -57,7 +81,8 @@ class AxisTests(TestCase):
         for _ in range(2):
             steps = axis_store.executable(self.doc, self.db)
             self.assertEqual([s.kind for s in steps],
-                             ["ready", "change", "change", "side", "side", "side", "skill", "attack"])
+                             ["ready", "change", "change", "side", "side", "side", "skill",
+                              "default", "default", "attack"])
             self.assertEqual([s.actor for s in steps[1:3]], [1, 2])
 
     def test_wrong_actor(self):
@@ -87,6 +112,7 @@ class AxisTests(TestCase):
         live.images.names = {2: "手冢 咲"}
         live.images.order.return_value = live.order
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        live.confirm_key = None
         live.open_panel.return_value = live.capture.return_value = frame
         step = axis_store.executable(self.doc, self.db)[1]
         live.step = step

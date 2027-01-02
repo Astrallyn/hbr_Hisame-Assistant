@@ -5,17 +5,28 @@ from time import monotonic
 
 import cv2
 
-from .catalog import ROOT
+from .catalog import USER_ROOT
 
 from .feedback import ClickAttempts, Loading
 from .orb_page import valid_page
 from .settings import ENERGY_RETREAT, ENERGY_STOP, MAX_MULTIPLIER, SPIRAL_SUPPLIES
 from .spiral_combat import Combat
 from .spiral_rewards import identify, popup
-from .spiral_cards import catalog, crystal_delta, preferred_card, discard_slot, ranks, superior
+from .spiral_cards import (
+    catalog,
+    crystal_delta,
+    discard_slot,
+    preferred_card,
+    ranks,
+    reserve_discard_slot,
+    superior,
+)
 from .spiral_field_screen import (
     ACTIVE_X, CENTERS, REFRESH_X, SUPPLY_Y, battle_settlement, read_scene,
 )
+
+# 新卡确认页只比对标题；卡面和按钮在返回确认页时可能带有高亮动画。
+CONFIRM_TITLE_GUARD = (480, 65, 800, 103)
 
 
 # 操作名、点击位置、点击前须再次匹配的文字区域。战斗奖励页无“继续”文字。
@@ -85,7 +96,7 @@ def enter(driver):
 
 def save_card_error(frame, log, *, replacing=False):
     # 只保留游戏内的卡片区域，不截取桌面、队伍或其他窗口。
-    path = ROOT / "diagnostics" / f"spiral_cards_{datetime.now():%Y%m%d_%H%M%S_%f}.png"
+    path = USER_ROOT / "diagnostics" / f"spiral_cards_{datetime.now():%Y%m%d_%H%M%S_%f}.png"
     try:
         path.parent.mkdir(exist_ok=True)
         bottom = 610 if replacing else 568
@@ -137,12 +148,17 @@ class Pickup:
         self.discard_clicks = 0
         self.replaced_slot = None
         self.activation_requested = False
+        self.reserve_clicks = 0
+        self.reserve_replacing = None
+        self.reserve_declined = False
 
     def new_offer(self, scene, last_kind):
         """已离开上一批的三选一。刷新或确认页加载中的重复帧不算新拾取。"""
         if scene.kind != "cards":
             return False
-        if last_kind in ("confirm", "replace", "banner") or self.confirm_sent or self.reserve or self.discard_clicks == 2:
+        if last_kind in (
+            "confirm", "replace", "reserve_replace", "banner",
+        ) or self.confirm_sent or self.reserve or self.discard_clicks == 2:
             return True
         # 弃置后可能连续拾取，看见全新的可刷新批次才解除防重复点击。
         return self.abandoned and bool(scene.refresh) and all(scene.refresh)
@@ -163,7 +179,10 @@ class Pickup:
             else:
                 info = f"#{catalog()[key].number:03} · 优先级 {levels.get(key, '未设')}"
             rows.append(f"{i + 1}号 {name} {info}{status}")
-        label = "已发动" if scene.kind == "replace" else "三选一"
+        label = {
+            "replace": "已发动",
+            "reserve_replace": "储备已满",
+        }.get(scene.kind, "三选一")
         log(label + " · " + " / ".join(rows))
 
     def choose(self, scene, priority, send, active=(), log=lambda _: None, *, full=None):
@@ -254,29 +273,30 @@ class Pickup:
             self.final_cards = scene.cards
             self.wait_reason = "等待刷新后三张卡稳定"
             return
-        # 只在三张全部读清、已刷新并稳定后放弃本次获取，不触碰已有的四张。
-        if full and not missing and not any(c in levels and c not in redundant for c in known):
-            if any(scene.refresh):
-                self.wait_reason = "满卡时仍有可刷新项，等待核实"
+        # 未识别的卡可能是优先卡。确认本批三张均无可用优先项才点右上角弃置。
+        if not any(c in levels and c not in redundant for c in known):
+            if missing or len(known) != 3:
+                self.wait_reason = "还有卡片未确认，暂不弃置"
                 return
-            if send("已发动四张且无可用优先卡，弃置本次三选一", (1175, 67)):
+            if any(scene.refresh):
+                self.wait_reason = "仍有可刷新项，等待核实"
+                return
+            if send("刷新后无可用优先卡，弃置本次三选一", (1175, 67)):
                 self.abandoned = True
             return
         candidates = [c for c in known if c not in covered]
         best = preferred_card(priority, candidates)
-        index = scene.cards.index(best or (candidates or known)[0])
-        chosen = scene.cards[index]
-        reason = "命中优先列表" if best is not None else "未命中，选最左可用项"
+        chosen = best or preferred_card(priority, [c for c in known if c not in redundant])
+        index = scene.cards.index(chosen)
+        reason = "命中优先列表" if best is not None else "优先卡已有上位，保留优先项"
         self.selection_label = f"{reason} · #{catalog()[chosen].number:03}"
         if send(self.selection_label, (CENTERS[index], 320)):
             self.selected = chosen
             self.wait_reason = "选卡后未进入确认页"
 
     def confirm(self, scene, send, *, priority=(), reserve_single_use=True):
-        card = catalog().get(scene.cards[0])
-        if card is None:
-            return
-        if self.selected and self.selected != card.id:
+        recognized = catalog().get(scene.cards[0])
+        if recognized is not None and self.selected and self.selected != recognized.id:
             raise RuntimeError("确认页与选中的卡片不一致，请手动确认")
         # 动画期间可能重复读到上一次的确认页。每次进入只发送一次。
         if self.confirm_sent:
@@ -284,10 +304,17 @@ class Pickup:
         if self.discard_clicks:
             if self.discard_clicks != 2 or not self.selected:
                 raise RuntimeError("弃置操作未完成，请核对卡片")
+            card = catalog().get(self.selected)
+            if card is None:
+                raise RuntimeError("本次选中的新卡无法核对，请手动确认")
             # 两次点击旧卡后可能回到原确认页，仅可对同一张新卡再次发动。
+            # 高亮动画可能让卡面暂时识别失败，按已选中卡重试，直到真正发送成功。
             if send(f"弃置后确认发动 · #{card.number:03} {card.effect}", (910, 454)):
                 self.confirm_sent = True
                 self.activation_requested = True
+            return
+        card = recognized
+        if card is None:
             return
         # 关闭强制储备只放行优先列表中的一次性卡。弃置页退回时仍须储备。
         reserve_once = card.single_use and (reserve_single_use or card.id not in ranks(priority))
@@ -342,6 +369,39 @@ class Pickup:
             self.replaced_slot = slot
             self.replacing = scene.cards
 
+    def discard_reserve(self, scene, priority, send, log=lambda _: None):
+        """储备已满时按优先级替换最弱储备卡，或放弃不够强的新卡。"""
+        if self.selected is None:
+            raise RuntimeError("本次未读取新卡，无法处理已满的储备区")
+        if self.reserve_clicks >= 2 or self.reserve_declined:
+            return
+        self.wait_reason = ""
+        if None in scene.cards:
+            missing = "、".join(
+                str(i + 1) for i, key in enumerate(scene.cards) if key is None
+            )
+            self.wait_reason = f"储备区第 {missing} 张卡无法识别"
+            return
+        if self.reserve_replacing and self.reserve_replacing != scene.cards:
+            raise RuntimeError("四张储备卡的位置发生变化，停止弃置")
+        self.report(scene, ranks(priority), log)
+        slot = reserve_discard_slot(priority, scene.cards, self.selected)
+        if slot is None:
+            if send("新卡未强于储备区最弱卡，放弃本次新卡", (1210, 100)):
+                self.reserve_declined = True
+            return
+        old = scene.cards[slot]
+        number = catalog()[old].number
+        label = (
+            f"弃置储备卡 #{number:03} · 最弱储备 · "
+            f"{self.reserve_clicks + 1}/2"
+        )
+        # 两次点击同一卡位；第一次后缩短等待，确保游戏把两次输入识别为双击。
+        delay = 0.18 if self.reserve_clicks == 0 else 0.65
+        if send(label, (ACTIVE_X[slot], 380), delay):
+            self.reserve_clicks += 1
+            self.reserve_replacing = scene.cards
+
 
 def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
     cfg, control = driver.cfg, driver.control
@@ -371,15 +431,17 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
     energy_action = None
     error = "未识别到梦幻螺旋局内画面"
     deadline = control.elapsed() + cfg.timeout
+    card_deadline = 0
 
     def extend():
         nonlocal deadline
         deadline = control.elapsed() + cfg.timeout
 
     def reset_pickup():
-        nonlocal pickup, last_action, last_kind, last_card_frame
+        nonlocal pickup, last_action, last_kind, last_card_frame, card_deadline
         pickup = Pickup()
         last_action = last_kind = last_card_frame = None
+        card_deadline = 0
 
     def guarded_send(label, point, delay=0.65):
         if not still_visible(driver, version, frame, guard):
@@ -424,12 +486,24 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
                 driver.log("战斗或换层已接管，结束上一次拾取")
             deadline = control.elapsed() + cfg.battle_timeout
             continue
-        if control.elapsed() > deadline:
-            if (
-                last_kind in ("cards", "confirm", "replace")
-                and last_card_frame is not None
-            ):
-                save_card_error(last_card_frame, driver.log, replacing=last_kind == "replace")
+        if pickup.confirm_sent:
+            # 确认点击已经发出，后面通常接加载或战斗过场。此时只等待画面，
+            # 不沿用普通界面超时再次点击。
+            wait_deadline = max(deadline, card_deadline)
+        else:
+            card_deadline = 0
+            wait_deadline = deadline
+        if control.elapsed() > wait_deadline:
+            diagnostic = None
+            if pickup.confirm_sent:
+                diagnostic = frame if frame is not None else last_card_frame
+            elif last_kind in ("cards", "confirm", "replace", "reserve_replace"):
+                diagnostic = last_card_frame
+            if diagnostic is not None:
+                save_card_error(
+                    diagnostic, driver.log,
+                    replacing=last_kind in ("replace", "reserve_replace"),
+                )
             raise RuntimeError(error)
         if screen is None:
             continue
@@ -557,7 +631,9 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
         if combat:
             # 先移除上一战消耗的一次性卡，再登记本次新发动的卡。
             # 必须早于跑图 AUTO 的二次核对，核对期间可能已经进入下一战。
-            if scene.kind in ("cards", "auto_cards", "confirm", "replace", "banner"):
+            if scene.kind in (
+                "cards", "auto_cards", "confirm", "replace", "reserve_replace", "banner",
+            ):
                 combat.field_seen("增益卡界面")
             elif scene.kind == "accessory":
                 combat.field_seen("饰品提示")
@@ -646,11 +722,13 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
             if last_kind == "banner":
                 banner_since = control.elapsed()
             extend()
-        if auto_cards and scene.kind in ("auto_cards", "cards", "confirm", "replace", "banner"):
+        if auto_cards and scene.kind in (
+            "auto_cards", "cards", "confirm", "replace", "reserve_replace", "banner",
+        ):
             pickup.reward_seen = True
             error = "FULL 模式等待游戏自动选卡超时，请手动核对"
             continue
-        if scene.kind in ("cards", "confirm", "replace"):
+        if scene.kind in ("cards", "confirm", "replace", "reserve_replace"):
             last_card_frame = frame
         if scene.kind == "supply":
             if once:
@@ -684,19 +762,40 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
                 error = pickup.wait_reason + "，请手动选卡"
         elif scene.kind == "confirm":
             error = "无法核对卡片效果，请手动选择储备或发动"
-            guard = (822, 426, 941, 479)
+            guard = CONFIRM_TITLE_GUARD
             pickup.confirm(
                 scene, guarded_send, priority=cfg.spiral_card_priority,
                 reserve_single_use=cfg.spiral_reserve_single_use,
             )
             if pickup.confirm_sent:
                 error = "已确认卡片，等待游戏切换画面超时，未重复点击"
+                if not card_deadline:
+                    wait = max(cfg.timeout, cfg.battle_timeout)
+                    card_deadline = control.elapsed() + wait
+                    driver.log(
+                        f"卡片确认已发送，切换到下一画面最多等待 {wait} 秒，"
+                        "期间不重复点击"
+                    )
         elif scene.kind == "replace":
             error = "未能核实已发动卡或替换结果，已停止弃置"
             guard = (337, 123, 941, 165)
             pickup.replace(scene, cfg.spiral_card_priority, guarded_send, driver.log)
             if pickup.wait_reason:
                 error = pickup.wait_reason + "，已停止弃置"
+        elif scene.kind == "reserve_replace":
+            error = "无法核对储备区卡牌，请手动选择要弃置的储备卡"
+            guard = (337, 130, 946, 169)
+            pickup.discard_reserve(
+                scene, cfg.spiral_card_priority, guarded_send, driver.log,
+            )
+            if pickup.wait_reason:
+                error = pickup.wait_reason + "，已停止弃置储备卡"
+            elif pickup.reserve_declined:
+                error = "储备区已满且新卡未强于最弱储备卡，已放弃新卡，等待切换画面超时"
+            elif pickup.reserve_clicks >= 2:
+                error = "已双击储备卡弃置并替换，等待游戏切换画面超时，未重复点击"
+            else:
+                error = "已确认要弃置的储备卡，等待游戏切换画面超时"
         elif scene.kind == "banner":
             # AUTO 会自行收起短暂提示。仅在提示持续存在时才核实并关闭。
             if not auto or control.elapsed() - banner_since >= 2.5:

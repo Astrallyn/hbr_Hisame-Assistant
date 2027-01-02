@@ -88,7 +88,7 @@ class BackgroundWindow(GameWindow):
             raise RuntimeError(f"激活通知超时或失败（错误 {err}），未点击")
 
     def focus_for_paging(self):
-        """仅在复位模式、助手自己位于前台时，允许把焦点交给绑定游戏。"""
+        """后台点击复位或前台键盘获准时，可由助手把焦点交给绑定游戏。"""
         self.ready()
         active = foreground()
         if not self.restore or not active or pid_of(active) != os.getpid():

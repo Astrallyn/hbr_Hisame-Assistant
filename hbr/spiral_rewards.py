@@ -95,23 +95,22 @@ def portrait(frame, unique):
     return match_face(crop, "unique_" if unique else "normal_", scales)
 
 
-def match_face(crop, prefix, scales):
-    sizes = [cv2.resize(crop, (n, n)) for n in scales]
+def match_face(crop, prefix, scales, *, inside=False):
+    # 战斗头像只截了圆心区域，缩小后在模板内搜索。迷宫和潜能弹窗则相反。
+    interpolation = cv2.INTER_AREA if inside else cv2.INTER_LINEAR
+    sizes = [cv2.resize(crop, (n, n), interpolation=interpolation) for n in scales]
     by_character = {}
     for key, template in templates().items():
         if key.startswith(prefix):
-            score = max(
-                cv2.matchTemplate(im, template, cv2.TM_CCOEFF_NORMED).max()
-                for im in sizes
-            )
+            score = 0
+            for im in sizes:
+                image, part = (template, im) if inside else (im, template)
+                score = max(score, cv2.matchTemplate(image, part, cv2.TM_CCOEFF_NORMED).max())
             label = key[len(prefix) :].split("_")[0]
             by_character[label] = max(score, by_character.get(label, 0))
     scores = sorted(((s, label) for label, s in by_character.items()), reverse=True)
-    if (
-        len(scores) >= 2
-        and scores[0][0] >= 0.80
-        and scores[0][0] - scores[1][0] >= 0.055
-    ):
+    minimum, margin = (0.85, 0.075) if inside else (0.80, 0.055)
+    if len(scores) >= 2 and scores[0][0] >= minimum and scores[0][0] - scores[1][0] >= margin:
         return scores[0][1]
     return None
 

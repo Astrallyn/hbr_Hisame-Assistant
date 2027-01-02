@@ -10,7 +10,7 @@ from weakref import WeakSet
 
 from PIL import Image, ImageOps, ImageTk
 
-from .catalog import ROOT, read_json, write_json
+from .catalog import USER_ROOT, read_json, write_json
 
 # 使用原有色值作为界面颜色标识，保留新建控件和运行时更新所用的语义。
 BG = "#F1F4F7"
@@ -114,7 +114,7 @@ def backdrop(image, size, opacity):
 class Appearance:
     def __init__(self, root, style, directory=None):
         self.root, self.style = root, style
-        folder = Path(directory) if directory else ROOT
+        folder = Path(directory) if directory else USER_ROOT
         self.settings = folder / "appearance.json"
         self.picture = folder / "background.png"
         self.widgets = WeakSet()

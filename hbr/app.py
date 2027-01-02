@@ -1,6 +1,7 @@
 """Tk 主线程仅负责界面。任务、截帧和数据更新使用工作线程。"""
 
 import logging
+import os
 import queue
 import threading
 import tkinter as tk
@@ -29,7 +30,7 @@ from .ui_kit import (
     TEXT,
     PALE,
 )
-from .catalog import ROOT, CACHE, read_json, sync
+from .catalog import ROOT, USER_ROOT, CACHE, read_json, sync
 from .settings import (
     Settings,
     MODES,
@@ -286,7 +287,12 @@ class App:
         header = frame(output)
         header.pack(fill="x", pady=(0, px(10)))
         label(header, "运行日志", 13, bold=True).pack(side="left")
-        label(header, "本地保存  ·  run.log", 9, MUTED).pack(side="right")
+        if USER_ROOT != ROOT:
+            open_data = button(header, "打开个人数据目录", lambda: os.startfile(USER_ROOT), "secondary")
+            open_data.config(pady=px(3), padx=px(7))
+            open_data.pack(side="right")
+        else:
+            label(header, "本地保存  ·  run.log", 9, MUTED).pack(side="right")
         self.console = Text(
             output,
             bg="#F6F9FB",
@@ -621,6 +627,7 @@ class App:
         for editor in self.editors:
             editor.trial_button.config(state="disabled")
             editor.trial_picker.config(state="disabled")
+            editor.axis_input.config(state="disabled")
         self.combat.refresh()
         self.team_panel.refresh()
 
@@ -647,6 +654,8 @@ class App:
                     desc = f"{cfg.combat_description}\n请从设置的起始层入场后开启辅助。跑图已开时会重新选择模式。"
                     desc += f"\nBOSS 前补给 · {cfg.supply_description}\n{cfg.energy_description}\n跑图 NORMAL 按优先级选卡和替换，FULL 由游戏选卡。停止辅助不会关闭游戏 AUTO。"
                     desc += "\n根据换层画面识别 55F 起每 5 层的 BOSS，请留意首次进战时 AUTO 的切换。"
+            if cfg.axis_key and action in ("cycle", "assist"):
+                desc += f"\n战斗轴使用{cfg.axis_input}。{cfg.axis_note}其他流程仍使用原输入方式。"
             if not messagebox.askokcancel(
                 "梦幻螺旋实机操作",
                 f"{cfg.title} · {cfg.input_mode}\n{desc}\n\n{INPUT_NOTES[cfg.input_mode]}"
@@ -658,6 +667,8 @@ class App:
             return self.fail(str(exc))
         finally:
             self.confirming = False
+        if action == "cycle" and cfg.spiral_route.enabled:
+            self.spiral_page.counter.start(cfg.spiral_route.legs)
         self.live.set(True)
         self.begin_run(cfg)
         self.status.set("梦幻螺旋实机运行")
@@ -696,12 +707,15 @@ class App:
                 note = "本机此前使用「后台消息」时未能开始行动。建议取消后改选「后台点击复位」。"
             elif cfg.use_mouse:
                 note += "确认后请在 45 秒内切回游戏。"
-            note += paging_note(cfg)
+            if cfg.axis_key:
+                note = cfg.axis_note
+            else:
+                note += paging_note(cfg)
             if not messagebox.askokcancel(
                 "测试战斗轴 · 实机操作",
                 f"「{name}」共 {count} 行，使用当前编辑内容。\n"
-                f"{cfg.title} · {cfg.input_mode}\n{note}\n\n"
-                "请在 T1 手动指令页关闭 AUTO。确认后将实际换人、选技能、使用 OD 并开始行动。"
+                f"{cfg.title} · {cfg.axis_input if cfg.axis_key else cfg.input_mode}\n{note}\n\n"
+                "请在可操作的指令页关闭 AUTO。确认后将实际换人、选技能、使用 OD 并开始行动。"
                 "只执行当前战斗，不会保存或启用此轴。\n\n"
                 f"{cfg.pause_key} 暂停或继续，{cfg.stop_key} 停止。",
                 parent=self.root,
@@ -719,7 +733,7 @@ class App:
         self.notice.config(
             text=f"实机测试中  ·  {cfg.pause_key} 暂停或继续  ·  {cfg.stop_key} 停止"
         )
-        self.log(f"测试战斗轴 · {name} · {count} 行 · {cfg.input_mode}")
+        self.log(f"测试战斗轴 · {name} · {count} 行 · {cfg.axis_input if cfg.axis_key else cfg.input_mode}")
 
         def job():
             try:
@@ -789,10 +803,13 @@ class App:
                         f"\nBOSS {ORBS[cfg.orb]} · {cfg.orb} · {cfg.item} · {reward}"
                     )
                     desc += "\n操作多次无效时会尝试返回主界面重启，保留已完成场次。重新进场可能再次消耗资源。"
-                desc += f"\n输入方式 · {cfg.input_mode}"
-                if cfg.use_mouse:
-                    desc += "\n启动后 45 秒内切回游戏，保持前台无遮挡。鼠标将自动移动和点击，切出游戏即停止。"
+                if cfg.keyboard_only:
+                    desc += f"\n战斗轴使用{cfg.axis_input}。{cfg.axis_note}"
                 else:
+                    desc += f"\n输入方式 · {cfg.input_mode}"
+                if not cfg.keyboard_only and cfg.use_mouse:
+                    desc += "\n启动后 45 秒内切回游戏，保持前台无遮挡。鼠标将自动移动和点击，切出游戏即停止。"
+                elif not cfg.keyboard_only:
                     desc += "\n" + INPUT_NOTES[cfg.input_mode]
                     if cfg.enhanced:
                         desc += "\n保持游戏非最小化。"
@@ -804,7 +821,10 @@ class App:
                     if cfg.axis_doc:
                         desc += f"\n已启用 {cfg.axis_doc['name']} · {len(cfg.axis_doc['turns'])} 行。将按轴自动换人、选择技能并触发 OD。"
                     desc += "\n请确保游戏 AUTO 已关闭且角色与技能配置正确。"
-                    desc += paging_note(cfg)
+                    if not cfg.axis_key:
+                        desc += paging_note(cfg)
+                if cfg.axis_key and not cfg.keyboard_only and (cfg.is_spiral or cfg.strategy == "战斗轴"):
+                    desc += f"\n战斗轴使用{cfg.axis_input}。{cfg.axis_note}其他流程仍使用原输入方式。"
                 if minutes is not None:
                     desc += (
                         f"\n\n已勾选定时关机。运行 {minutes} 分钟后完成当前轮，"
@@ -904,6 +924,8 @@ class App:
     def set_progress(self, pair):
         i, n, battles = pair
         self.completed = i
+        if self.spiral_page.counter.running:
+            self.spiral_page.counter.update(i, battles)
         if self.running_cfg.is_skirmish:
             self.battle_count.set(
                 f"{battles} 次" if self.live.get() else "0 次（演练不计入）"
@@ -934,6 +956,8 @@ class App:
         self.bar.config(maximum=limit, value=min(elapsed, limit))
 
     def finish(self, message):
+        if self.spiral_page.counter.running:
+            self.spiral_page.counter.finish()
         if (
             not self.testing
             and self.running_cfg.is_skirmish
@@ -951,7 +975,8 @@ class App:
         self.shutdown.reset()
         for editor in self.editors:
             editor.trial_button.config(state="normal", text="测试战斗轴")
-            editor.trial_picker.config(state="readonly")
+            editor.refresh_trial_mode()
+            editor.axis_input.config(state="readonly")
         self.combat.refresh()
         self.team_panel.refresh()
         if not self.testing:
@@ -965,6 +990,8 @@ class App:
     def toggle(self):
         if self.control and not self.shutdown.pending:
             paused = self.control.toggle()
+            if self.spiral_page.counter.running:
+                self.spiral_page.counter.set_paused(paused)
             self.pause.config(text="继续" if paused else "暂停")
             self.status.set(
                 "已暂停"
@@ -1052,10 +1079,11 @@ def main(extra_pages=()):
     dpi_aware()
     # 让任务栏按助手分组，避免沿用 pythonw 的图标。
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    USER_ROOT.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
         handlers=[
             RotatingFileHandler(
-                ROOT / "run.log", maxBytes=1_000_000, backupCount=3, encoding="utf8"
+                USER_ROOT / "run.log", maxBytes=1_000_000, backupCount=3, encoding="utf8"
             )
         ],
         level=logging.INFO,

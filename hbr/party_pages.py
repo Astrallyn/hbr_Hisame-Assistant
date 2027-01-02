@@ -42,14 +42,17 @@ class Key(c.Structure):
 
 
 def skill_key(release, *, cancel=False):
+    send_scan(0x0E if cancel else 0x50, release, extended=not cancel)
+
+
+def send_scan(scan, release, *, extended=False):
     event = Input()
     event.kind = 1
     key = Key.from_buffer(event, Input.mouse.offset)
-    # 技能页取消使用 Backspace，只有向下键带扩展键标记。
-    key.scan = 0x0E if cancel else 0x50
-    key.flags = (0x8 if cancel else 0x9) | (2 if release else 0)
+    key.scan = scan
+    key.flags = 0x8 | int(extended) | (2 if release else 0)
     if send_input(1, c.byref(event), c.sizeof(event)) != 1:
-        raise RuntimeError("技能页按键未发送")
+        raise RuntimeError("战斗按键未送达，请检查游戏与助手权限")
 
 
 def title_strip(frame, line):
@@ -454,7 +457,7 @@ def scan(
             after = normal()
             if not (exchanged(after, orig, slot) if n < 4 else row(after, orig)):
                 raise RuntimeError("站位变化与预期不符，请检查前后排")
-    log("六名角色站位已复原，正在识别技能名称")
+    log("六名角色站位已复原，正在核对头像和技能名称")
     return assemble(source, key, [None] * 6, avatars, counts, log, spiral=spiral)
 
 

@@ -10,7 +10,7 @@ from .flow import END
 from .overdrive import read_menu
 from .party_read import command_page, panel
 from .runner import Live
-from .settings import Settings
+from .settings import AXIS_INPUTS, Settings
 
 
 def trial_settings(doc, skills, values):
@@ -22,6 +22,7 @@ def trial_settings(doc, skills, values):
         mode="单场战斗",
         strategy="战斗轴",
         axis_doc=deepcopy(doc),
+        axis_input=values.get("axis_input", AXIS_INPUTS[0]),
         battle_timeout=timeout,
         **{
             key: values[key].strip()
@@ -52,12 +53,12 @@ def check_battle(driver):
         if not command_page(frame) or panel(frame) or read_menu(frame):
             raise RuntimeError(
                 "未检测到可操作的战斗界面。请先进入战斗，关闭 AUTO 和技能或 OD 菜单，"
-                "在 T1 出现「开始行动」后重试。"
+                "在当前指令页出现「开始行动」后重试。"
             )
     try:
         outcome(driver.detector.scan(frame))
     except EndOfBattle:
-        raise RuntimeError("当前战斗已结束，请在下一场战斗的 T1 指令页测试。") from None
+        raise RuntimeError("当前战斗已结束，请在下一场战斗的指令页测试。") from None
     control.wait()
     if version != control.version:
         raise RuntimeError("检测时发生暂停，请重新测试战斗轴。")
@@ -74,7 +75,7 @@ def run_trial(cfg, skills, control, log, *, window=None, detector=None, spiral_r
     for step in steps:
         control.wait()
         log(step.label)
-        # 首个 ready 或 pre 会再次核对 T1 与六人头像，然后才允许点击。
+        # 首个 ready 或 pre 会再次核对指令页与六人头像，然后才允许点击。
         if driver.execute(step) in END:
             return f"战斗提前结束，已提交 {submitted} 行，未操作结算界面。"
         if step.kind == "attack":

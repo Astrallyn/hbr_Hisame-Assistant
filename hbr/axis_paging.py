@@ -12,9 +12,9 @@ def paging_note(cfg):
     for row in doc["turns"]:
         for move in row["moves"]:
             skills = doc["team"]["members"][move["actor"] - 1]["skills"]
-            if any(s["skill"] == move["skill"] and s["index"] > 3 for s in skills):
+            if len(skills) > 3:
                 return (
-                    "\n此轴需要技能翻页。后台方向键无效时，如助手在前台，将切换到游戏。"
+                    "\n此轴可能需要技能翻页。后台方向键无效时，如助手在前台，将切换到游戏。"
                     "若正在使用其他程序，请在提示后用 Alt+Tab 切回游戏，翻页期间保持游戏前台。"
                 )
     return ""
@@ -27,35 +27,28 @@ def locate(images, frame, person, item):
     lines = range(1, count + 1)
     if count != min(3, len(person["skills"])):
         raise RuntimeError("当前技能行数与读取结果不符，请重新读取队伍")
-    titles = {
-        form["name"]: skill["index"]
-        for skill in person["skills"]
-        for form in skill["forms"]
-    }
-    rows = [
-        images.visible_name(frame, actor, line, titles, ocr=False) for line in lines
-    ]
-    offsets = {titles[name] - line for line, name in enumerate(rows, 1) if name}
-    if len(offsets) > 1:
-        raise RuntimeError("技能列表顺序与读取结果不符，请重新读取队伍")
-    if offsets:
-        line = item["index"] - offsets.pop()
-        if line not in lines:
-            if count < 3:
-                raise RuntimeError("当前短技能列表与读取顺序不符，请重新读取队伍")
-            return None
-        name = rows[line - 1] or images.visible_name(frame, actor, line, titles)
-        if name and titles[name] == item["index"]:
-            return line, name
-        raise RuntimeError(f"未确认第 {item['index']} 项技能标题，停止选择")
-    # 画面偏移、灰色字体或相近的名称使模板分数不足时再使用 OCR。
+    titles = skill_names(person)
+    wanted = {form["name"] for form in item["forms"]}
+    # 先在所有可见行比较标题模板，仅对未认出的行做文字识别。
+    unknown = []
     for line in lines:
-        name = images.visible_name(frame, actor, line, titles)
-        if name and titles[name] == item["index"]:
+        name = images.visible_name(frame, actor, line, titles, ocr=False)
+        if name in wanted:
             return line, name
-    if count < 3:
-        raise RuntimeError(f"未确认第 {item['index']} 项技能标题，短列表无需翻页")
+        if not name:
+            unknown.append(line)
+    for line in unknown:
+        name = images.visible_name(frame, actor, line, titles)
+        if name in wanted:
+            return line, name
+    if len(person["skills"]) <= count:
+        names = " / ".join(sorted(wanted))
+        raise RuntimeError(f"当前技能列表未确认「{names}」，请核对技能名称")
     return None
+
+
+def skill_names(person):
+    return tuple(form["name"] for skill in person["skills"] for form in skill["forms"])
 
 
 def moved(before, after):

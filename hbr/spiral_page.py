@@ -8,6 +8,7 @@ from .axis_ui import AxisEditor, compact
 from .catalog import read_json
 from .spiral_order_ui import OrderEditor
 from .spiral_route_ui import RouteEditor, toggle
+from .spiral_counter import RouteCounter
 from .spiral_cards import ranks
 from .settings import (
     INPUT_MODES,
@@ -118,6 +119,9 @@ class SpiralPage:
 
         guide = frame(left, PALE, padx=px(10), pady=px(3))
         guide.pack(fill="x", pady=(px(3), 0))
+        self.counter = RouteCounter(app.root)
+        self.count_button = button(guide, "自动记战", self.counter.show, "primary")
+        self.count_button.config(padx=px(9), pady=px(4))
         self.route_title = label(guide, "", 10, TEAL, True)
         self.route_title.pack(anchor="w")
         self.route_help = label(guide, "", 9, MUTED)
@@ -130,6 +134,8 @@ class SpiralPage:
     def set_route(self, route):
         infinite, repeats = route.infinite, route.repeats
         self.route = route
+        if not route.enabled and self.counter.window is not None:
+            self.counter.window.withdraw()
         self.repeat_var.set(str(repeats))
         self.infinite.set(infinite)
 
@@ -184,8 +190,12 @@ class SpiralPage:
         extra = f" +{len(self.fallback_items)}" if self.fallback_items else ""
         self.item_button.config(text=f"{self.items[0]}{extra}  ▾")
         self.update_repeat()
+        if self.route.enabled and self.counter.legs:
+            self.count_button.pack(side="right", before=self.route_title)
+        else:
+            self.count_button.pack_forget()
         self.route_help.config(text=(
-            "一键循环从 51F 出击，按各局倍率执行。分步操作仍用上方设置。"
+            "一键循环从 51F 出击，按各局倍率执行并自动弹出记战窗口。"
             if self.route.enabled else "手动填写局数或勾选无限循环。每局战斗场数可在「路线编辑」中调整。"
         ))
         if self.app.vars["spiral_mob_auto"].get() == "FULL" and not self.app.combat.boss_swap.get():

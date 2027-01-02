@@ -5,11 +5,12 @@ from datetime import datetime
 import re
 import cv2
 import numpy as np
-from .catalog import ROOT, CACHE, read_json, write_json
+from .catalog import USER_ROOT, CACHE, read_json, write_json
 from .vision import recognize, recognize_line, canonical
 from .skill_elements import element
+from .spiral_rewards import characters as face_names, match_face
 
-TEAMS = ROOT / "teams"
+TEAMS = USER_ROOT / "teams"
 ACTIVE = TEAMS / "current.json"
 
 
@@ -88,6 +89,19 @@ def resolve(skills, character, names, elements=None):
     return found[0]
 
 
+def avatar_character(avatar):
+    """只用指令页头像中心的 68 × 68 截图。旧尺寸和不确定结果沿用技能识别。"""
+    if avatar is None or avatar.shape != (68, 68, 3):
+        return None
+    try:
+        label = match_face(avatar, "style_", (21, 22, 23), inside=True)
+        if label == "Karen":
+            label = "KAsakura"
+        return face_names().get(label) if label else None
+    except (OSError, ValueError, KeyError, cv2.error):
+        return None
+
+
 def identify(db, names):
     candidates = None
     for title_text in names:
@@ -116,9 +130,16 @@ def assemble(source, key, characters, avatars, counts, progress=lambda msg: None
     dest = TEAMS / key
     dest.mkdir(parents=True, exist_ok=False)
     db = read_json(CACHE)["skills"]
-    titles = skill_titles(db)
+    all_titles = skill_titles(db)
     members = []
     for i, (character, avatar, count) in enumerate(zip(characters, avatars, counts), 1):
+        if not character:
+            character = avatar_character(avatar)
+            progress(f"第 {i} 位 · 头像识别为 {character}" if character
+                     else f"第 {i} 位 · 头像未确认，改用技能名识别")
+        titles = skill_titles({
+            sid: skill for sid, skill in db.items() if skill["character"] in (character, "光球")
+        }) if character else all_titles
 
         def save(im, tag):
             path = dest / f"{i}_{tag}.png"
@@ -128,7 +149,12 @@ def assemble(source, key, characters, avatars, counts, progress=lambda msg: None
         def sample(tag):
             path = Path(source) / f"scan{i}_{tag}.png"
             im = read_image(path)
-            name = scan_title(im, titles)
+            try:
+                name = scan_title(im, titles)
+            except ValueError as exc:
+                raise ValueError(f"第 {i} 位 {character or ''} · {tag} · {exc}") from exc
+            if character and canonical(name) not in titles:
+                raise ValueError(f"第 {i} 位 {character} 与技能「{name}」不符，请核对头像和技能名")
             save(im, tag)
             return name
 
@@ -138,6 +164,8 @@ def assemble(source, key, characters, avatars, counts, progress=lambda msg: None
         originals = [sample(f"{j:02}") for j in range(1, count + 1)]
         if not character:
             character = identify(db, originals)
+        if any(m["character"] == character for m in members):
+            raise ValueError(f"第 {i} 位重复识别为 {character}，请核对编队")
         member = dict(
             slot=i,
             character=character,

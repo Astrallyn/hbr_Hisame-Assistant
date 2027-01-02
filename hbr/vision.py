@@ -4,11 +4,11 @@ import hashlib
 import unicodedata
 from functools import lru_cache
 import threading
-from .catalog import ROOT, read_json, write_json
+from .catalog import ROOT, USER_ROOT, read_json, write_json
 from .settings import ORBS
 from .cn_layout import ClientLayout
 
-TEMPLATES = ROOT / "templates"
+TEMPLATES = USER_ROOT / "templates"
 LOCK = threading.Lock()
 
 
@@ -160,9 +160,7 @@ class Detector:
         if menu:
             # 遮罩下的 AUTO 和战斗按钮不能穿透菜单。
             hits = menu.hits()
-            if not menu.consistent:
-                hits["blocked"] = (0, 0)
-                return Screen([], hits, "OD 数字颜色和按键提示不一致")
+            # 动画期间更高档位可能暂时读成待确认；已请求的档位可用时仍可继续。
             return Screen([], hits)
         if words is None:
             words = recognize(bgr)

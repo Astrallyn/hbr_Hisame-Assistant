@@ -139,12 +139,17 @@ class BattleImages:
             return scores[0][1]
         if not ocr:
             return None
-        value = canonical(title(strip))
+        try:
+            value = canonical(title(strip))
+        except ValueError:
+            # 单行文字置信度不足时继续检查其他行。
+            return None
+        matches = []
         for _, name in scores:
             raw = name[:-3] if (actor, name) in self.elements else name
             if canonical(raw) == value:
-                return name
-        return None
+                matches.append(name)
+        return matches[0] if len(matches) == 1 else None
 
 
 def usable(frame, line):

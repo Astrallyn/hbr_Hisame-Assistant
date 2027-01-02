@@ -72,6 +72,9 @@ class ODMenu:
                     result[f"od_{level}"] = CENTERS[level - 1]
         return result
 
+    def available(self, level):
+        return type(level) is int and level in (1, 2, 3) and self.states[level - 1] == AVAILABLE
+
     def describe(self):
         return "    ".join(f"OD{i} {s}" for i, s in enumerate(self.states, 1))
 
@@ -156,9 +159,9 @@ def selection_point(previous, current, level):
         raise ValueError("OD 等级仅支持 1、2、3")
     first = read_menu(previous)
     second = read_menu(current)
-    if first is None or first != second or not second.consistent:
+    if first is None or first != second:
         raise RuntimeError("OD 菜单状态不稳定，未选择")
-    if second.states[level - 1] != AVAILABLE:
+    if not second.available(level):
         raise RuntimeError(f"OD{level} 不可选，未改用其他等级")
     return CENTERS[level - 1]
 

@@ -6,7 +6,7 @@ from datetime import datetime
 
 import cv2
 
-from .catalog import ROOT
+from .catalog import USER_ROOT
 from .feedback import ClickAttempts
 from .party_read import command_page, panel, target_page
 from .settings import SPIRAL_BATTLES
@@ -15,6 +15,7 @@ from .spiral_active import ActiveCards
 from .spiral_field_screen import SUPPLY_TITLES, battle_settlement
 from .spiral_rewards import popup
 from .spiral_enemies import is_dual, is_gold
+from .spiral_bosses import BOSSES, identify_boss
 from .vision import recognize_line
 
 
@@ -27,7 +28,7 @@ COMMAND_RECHECK = 5.0
 
 def save_auto_error(frame, log):
     # 保留战斗模式选项，以区分未打开菜单和选项未生效。
-    path = ROOT / "diagnostics" / f"spiral_auto_{datetime.now():%Y%m%d_%H%M%S_%f}.png"
+    path = USER_ROOT / "diagnostics" / f"spiral_auto_{datetime.now():%Y%m%d_%H%M%S_%f}.png"
     try:
         path.parent.mkdir(exist_ok=True)
         buttons = cv2.hconcat([frame[0:96, 130:565], frame[544:640, -220:]])
@@ -161,6 +162,7 @@ class Combat:
         self.field_samples = deque(maxlen=3)
         self.first_turn = None
         self.confirmed_auto = None
+        self.boss_wait = None
         self.reset_auto()
 
     def field_seen(self, reason):
@@ -301,7 +303,15 @@ class Combat:
         if clicks.exhausted:
             save_auto_error(frame, driver.log)
             raise RuntimeError(f"{label} · 战斗 AUTO {action}后未确认画面变化，请核对游戏菜单")
-        if clicks.send(driver.window, point, driver.log, hold=AUTO_HOLD):
+        if not mode and driver.cfg.axis_key:
+            from .axis_keyboard import press_key
+
+            press_key(driver.window, "R")
+            clicks.sent += 1
+            sent = True
+        else:
+            sent = clicks.send(driver.window, point, driver.log, hold=AUTO_HOLD)
+        if sent:
             self.auto_action = action
             self.auto_mode = self.auto_sample = None
             n = clicks.sent
@@ -385,28 +395,50 @@ class Combat:
         if active:
             self.awaiting_command = False
         if not self.chosen:
+            order = driver.cfg.spiral_order
             key = "dual" if kind == "boss" else "gold"
-            special = driver.cfg.spiral_order.special.get(key)
-            # 专用轴先保护首回合，再等敌名及血条出现。只在确认普通战时消耗队列。
-            if special and not active and not auto_ready(frame):
-                return True
-            if not special or not active:
-                if kind == "mob" and special and is_gold(frame):
-                    self.gold_floor = self.floor
-                    driver.log(f"{self.floor}F · 黄金跳虫")
-                match = (
-                    self.gold_floor == self.floor
-                    if kind == "mob"
-                    else special and is_dual(frame)
+            special = order.special.get(key)
+            boss_key = None
+            if kind == "boss" and order.boss_axes:
+                boss_key = identify_boss(frame) if order.boss_advanced else None
+                if order.boss_advanced and boss_key is None:
+                    # 等战斗 HUD 出现后再计时，给敌名 OCR 少量重试余量。
+                    if not active and not auto_ready(frame):
+                        return True
+                    if self.boss_wait is None:
+                        self.boss_wait = now
+                    if now - self.boss_wait < 1.5:
+                        return True
+                elif boss_key is not None:
+                    self.boss_wait = None
+            custom = order.boss_axis_for(boss_key) if boss_key else None
+            if custom:
+                self.override = custom
+                driver.log(
+                    f"{label} · {BOSSES[boss_key]['name']} · 专用轴「{custom['name']}」"
                 )
-                if match and special:
-                    self.override = special
-                    driver.log(f"{label} · 专用轴「{special['name']}」")
-                else:
-                    self.override = self.rotation.next_axis(
-                        kind, self.cards.ids, driver.log
-                    )
                 self.chosen = True
+            else:
+                # 专用轴先保护首回合，再等敌名及血条出现。只在确认普通战时消耗队列。
+                if special and not active and not auto_ready(frame):
+                    return True
+                if not special or not active:
+                    if kind == "mob" and special and is_gold(frame):
+                        self.gold_floor = self.floor
+                        driver.log(f"{self.floor}F · 黄金跳虫")
+                    match = (
+                        self.gold_floor == self.floor
+                        if kind == "mob"
+                        else special and is_dual(frame)
+                    )
+                    if match and special:
+                        self.override = special
+                        driver.log(f"{label} · 专用轴「{special['name']}」")
+                    else:
+                        self.override = self.rotation.next_axis(
+                            kind, self.cards.ids, driver.log
+                        )
+                    self.chosen = True
         profile = driver.cfg.spiral_default(kind)
         want_auto = self.chosen and self.override is None and profile.strategy == "AUTO"
         mode = profile.auto_mode if want_auto else None

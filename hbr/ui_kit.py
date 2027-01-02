@@ -1,3 +1,4 @@
+import tkinter as tk
 from tkinter import ttk
 
 from .appearance import (
@@ -209,3 +210,58 @@ def table(parent, columns, height=6):
     bar.pack(side="right", fill="y")
     tree.pack(fill="both", expand=True)
     return tree
+
+
+class Tooltip:
+    """轻量悬停提示。提示窗口不获取焦点，鼠标离开控件即关闭。"""
+
+    def __init__(self, widget, text):
+        self.widget = widget
+        self.text = text
+        self.window = None
+        widget.bind("<Enter>", self.show, add="+")
+        widget.bind("<Leave>", self.hide, add="+")
+        widget.bind("<ButtonPress>", self.hide, add="+")
+        widget.bind("<Destroy>", self.hide, add="+")
+
+    def show(self, _event=None):
+        if self.window is not None or not self.widget.winfo_exists():
+            return
+        tip = self.window = tk.Toplevel(self.widget)
+        tip.wm_overrideredirect(True)
+        try:
+            tip.wm_attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        skin = getattr(self.widget, "skin", None)
+        color = skin.color if skin is not None else lambda value, option="bg": value
+        tk.Label(
+            tip,
+            text=self.text,
+            bg=color(CARD),
+            fg=color(TEXT),
+            font=font(9),
+            padx=px(9),
+            pady=px(5),
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=color(LINE),
+        ).pack()
+        tip.update_idletasks()
+        width, height = tip.winfo_reqwidth(), tip.winfo_reqheight()
+        x = self.widget.winfo_rootx() + self.widget.winfo_width() + px(5)
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + px(4)
+        if x + width > tip.winfo_screenwidth() - px(8):
+            x = self.widget.winfo_rootx() - width - px(5)
+        if y + height > tip.winfo_screenheight() - px(8):
+            y = self.widget.winfo_rooty() - height - px(4)
+        tip.wm_geometry(f"+{max(0, x)}+{max(0, y)}")
+
+    def hide(self, _event=None):
+        if self.window is None:
+            return
+        try:
+            self.window.destroy()
+        except tk.TclError:
+            pass
+        self.window = None

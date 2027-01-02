@@ -86,7 +86,7 @@ class ActiveCards:
     def observe(self, scene, pickup):
         if self.inventory_verified and scene.kind == "field":
             return
-        if scene.kind in ("cards", "confirm", "replace", "banner"):
+        if scene.kind in ("cards", "confirm", "replace", "reserve_replace", "banner"):
             self.inventory_verified = False
         if scene.kind == "replace" and None not in scene.cards:
             self.entries = list(zip(scene.cards, scene.titles or ("",) * 4))

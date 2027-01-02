@@ -1,17 +1,20 @@
 """实机战斗轴。核对原操作是否生效，后置预约独立高速检测。"""
 
 import re
-from time import monotonic, sleep
+from time import monotonic
 from concurrent.futures import ThreadPoolExecutor
 import cv2
 from .axis_plan import swaps
+from .axis_keyboard import press_key, portrait_focus
+from .party_pages import FORM_FOCUS, LIMITER_FOCUS, same_page
 from .axis_capture import frames
 from .foreground import ForegroundWindow
 from .background import BackgroundWindow
 from .axis_screen import BattleImages, Reservation, bar_light, usable
 from .party_read import SLOTS, panel, command_page, target_page, template, similarity
-from .party_pages import skill_key, scan_focus, switch_icon, title_strip
-from .axis_paging import locate, moved
+from .party_pages import PANEL_CONTROLS, scan_focus, switch_icon, title_strip
+from .axis_paging import locate, moved, skill_names
+from .axis_store import named_skill
 from .axis_special import (
     SIDE_POINT, KAREN_FORMS, change_preview, change_visible,
     changes_portrait, form_point, ghost_turns, is_tezuka, side_button,
@@ -19,11 +22,11 @@ from .axis_special import (
 )
 from .overdrive import ENTRY, read_menu, selection_point, badge
 from .vision import recognize, recognize_line, canonical
-from .window import foreground
+from .window import GameWindow, foreground
 from .flow import END
 from .skirmish_cycle import check_return
 from .feedback import ClickAttempts, Loading, Recover, MAX_ATTEMPTS
-from .catalog import ROOT
+from .catalog import USER_ROOT
 from .cn_layout import turn_digits, turn_from_crop
 
 # 选档后旧指令页可能短暂重现。等待进场动画，再逐帧校验站位。
@@ -70,6 +73,10 @@ class ActionTimeout(RuntimeError):
     def __init__(self, message, *, can_retry=False):
         super().__init__(message)
         self.can_retry = can_retry
+
+
+class DirectionNotMoved(RuntimeError):
+    """方向键已投递，但画面稳定后仍未确认焦点或列表移动。"""
 
 
 class EndOfBattle(Exception):
@@ -173,7 +180,7 @@ def ocr_turn(frame):
 
 
 def save_turn_failure(frame, log, *, spiral=False):
-    path = ROOT / "diagnostics" / ("last_spiral_turn.png" if spiral else "last_axis_turn.png")
+    path = USER_ROOT / "diagnostics" / ("last_spiral_turn.png" if spiral else "last_axis_turn.png")
     try:
         path.parent.mkdir(exist_ok=True)
         # 仅保存战斗 AUTO 和回合数字附近的画面。
@@ -260,7 +267,23 @@ class AxisLive:
     def __init__(self, driver):
         self.cfg = driver.cfg
         self.doc = self.cfg.axis_doc
+        self.confirm_key = self.cfg.axis_key
+        self.key_channel = None
+        self.last_key = None
         self.window = driver.window
+        if self.cfg.foreground_keys and isinstance(self.window, GameWindow) and (
+            not isinstance(self.window, BackgroundWindow) or not self.window.restore
+        ):
+            # 跑图可单独使用前台鼠标。轴内截图和高速 OD 取帧仍使用窗口图，
+            # 发键前则允许切回游戏并使用前台扫描码。
+            bound = BackgroundWindow(
+                self.cfg.title,
+                lambda: driver.control.stop.is_set() or driver.control.pause.is_set(),
+                restore=True,
+            )
+            if (bound.hwnd, bound.pid) != (self.window.hwnd, self.window.pid):
+                raise RuntimeError("原绑定游戏已变化，未切换键盘绑定")
+            self.window = bound
         self.detector = driver.detector
         self.control = driver.control
         self.log = driver.log
@@ -289,14 +312,59 @@ class AxisLive:
         self.version = version
         return f
 
+    def key(self, key):
+        self.wait()
+        if self.version != self.control.version:
+            raise RuntimeError("暂停前的画面已失效，未发送战斗按键")
+        if self.cfg.foreground_keys:
+            self.ensure_keyboard_focus()
+            if self.version != self.control.version:
+                raise RuntimeError("切回游戏期间发生暂停，未发送战斗按键")
+        channel = press_key(
+            self.window, key,
+            background=self.cfg.foreground_keys,
+            follow_focus=self.cfg.foreground_keys,
+        )
+        if channel != self.key_channel:
+            self.log(f"{self.cfg.axis_input} · {channel} · 按键 {key}")
+        self.key_channel = channel
+        self.last_key = key
+
+    def ensure_keyboard_focus(self):
+        """前台键盘发键前取得游戏前台，复用旧模式的前台扫描码回退。"""
+        if foreground() == self.window.hwnd:
+            return
+        if self.window.focus_for_paging():
+            self.log("前台键盘 · 已自动切回游戏，改用前台扫描码")
+        if foreground() != self.window.hwnd:
+            self.log("请切回游戏 · 前台键盘需要游戏处于前台发送按键")
+            for _ in range(180):
+                self.wait(0.25)
+                self.window.check()
+                if foreground() == self.window.hwnd:
+                    break
+            else:
+                raise RuntimeError("等待游戏前台超时，未发送战斗按键")
+        self.wait(0.25)
+        if foreground() != self.window.hwnd:
+            raise RuntimeError("游戏失去焦点，未发送战斗按键")
+
     def click(self, xy, clicks, *, hold=None):
+        if self.confirm_key:
+            raise RuntimeError("纯键盘模式禁止鼠标操作，请核对战斗步骤")
         self.wait()
         if self.version != self.control.version:
             raise RuntimeError("暂停前的画面已失效，取消点击")
         return clicks.send(self.window, xy, self.log, hold=hold)
 
-    def click_checked(self, point, unchanged, *, hold=None):
-        """持续核对原控件，至少两帧保持原状才补点。"""
+    def click_checked(self, point, unchanged, *, hold=None, key=None):
+        """键盘只发一次，后续沿用相同的画面核对。数字键在不同页面的含义不同。"""
+        if self.confirm_key:
+            version = self.version
+            if not key or not unchanged(self.capture()) or version != self.version:
+                raise RuntimeError(f"{self.step.label} · 按键前画面已变化，未发送 {key}")
+            self.key(key)
+            return None
         clicks = ClickAttempts()
         self.click(point, clicks, hold=hold)
         sent = monotonic()
@@ -326,6 +394,8 @@ class AxisLive:
 
     def execute(self, step):
         self.step = step
+        if step.kind != "choose":
+            self.last_key = None
         self.deadline = self.control.active_time() + self.cfg.battle_timeout
         try:
             methods = {
@@ -342,6 +412,10 @@ class AxisLive:
             return step.kind
         except EndOfBattle as end:
             return end.args[0]
+        except RuntimeError:
+            if self.last_key and self.cfg.foreground_keys:
+                self.log(f"前台键盘 · 最近使用{self.key_channel}发送 {self.last_key}，请核对游戏响应。")
+            raise
 
     def wait_frame(
         self,
@@ -392,7 +466,8 @@ class AxisLive:
                 raise RuntimeError("未等到预期画面 · " + self.step.label)
             self.wait(0.09)
 
-    def wait_party(self, page, expected=None, *, retry=None, timeout=None, source=None):
+    def wait_party(self, page, expected=None, *, retry=None, timeout=None, source=None,
+                   timeout_error=None):
         """页面已出现但头像仍在变化时只重读，不重复之前的点击。"""
         samples = 0
         last = None
@@ -419,7 +494,8 @@ class AxisLive:
             return order
 
         frame = self.wait_frame(
-            page, timeout=timeout, retry=retry, identity=identify, source=source
+            page, timeout=timeout, retry=retry, identity=identify, source=source,
+            timeout_error=timeout_error,
         )
         if issue:
             self.log(f"头像已稳定 · 共核对 {samples} 帧，六人顺序 {last}")
@@ -428,7 +504,7 @@ class AxisLive:
 
     def save_party_failure(self, frame, detail):
         # 仅覆盖最近一次的六人头像区域，不保存桌面或完整游戏截图。
-        path = ROOT / "diagnostics" / "last_party.png"
+        path = USER_ROOT / "diagnostics" / "last_party.png"
         try:
             path.parent.mkdir(exist_ok=True)
             ok, data = cv2.imencode(".png", frame[519:666, 22:1080])
@@ -439,40 +515,13 @@ class AxisLive:
         except (OSError, ValueError, cv2.error) as exc:
             self.log(f"未能保存头像诊断图 · {exc}")
 
-    def command(self, turn=0, expected=None, retry=None):
-        if turn == 1 and self.spiral_return:
-            check = FirstTurnCheck()
-            f = self.wait_frame(manual_command, retry=retry)
-            retry = None
-            while not check.confirm(f, self.control, self.version, self.log):
-                self.wait(0.12)
-                f = self.wait_frame(manual_command)
-        elif turn:
-            f = self.wait_frame(command_page, retry=retry)
-            retry = None
-            actual = ocr_turn(f)
-            for _ in range(2):
-                if actual is not None:
-                    break
-                self.log(f"T{turn} 回合数字未读清，重新取帧核对")
-                self.wait(0.12)
-                f = self.wait_frame(command_page)
-                actual = ocr_turn(f)
-            if actual is None:
-                screen = self.detector.scan(f)
-                self.check_outcome(screen)
-                actual = next(
-                    (i for i in range(1, 100) if screen.get(f"turn_{i}")), None
-                )
-            if actual != turn:
-                save_turn_failure(f, self.log)
-                raise RuntimeError(
-                    f"应为 T{turn}，当前回合 {actual or '未确认'}，停止推进"
-                )
-        return self.wait_party(manual_command, expected, retry=retry)
+    def command(self, expected=None, retry=None):
+        """只确认可操作指令页和站位，不识别或校验 TURN。"""
+        timeout = 10 if self.confirm_key and self.last_key else None
+        return self.wait_party(manual_command, expected, retry=retry, timeout=timeout)
 
     def pre(self, step):
-        f = self.command(step.turn)
+        f = self.command()
         status = badge(f)
         if not status or status.queued or status.level < step.level:
             raise RuntimeError(f"前置 OD{step.level} 不可用或入口未确认，未开始行动")
@@ -484,6 +533,7 @@ class AxisLive:
                 and self.images.order(img) == self.order
                 and badge(img) == status
             ),
+            key="O",
         )
 
     def choose(self, step):
@@ -502,11 +552,13 @@ class AxisLive:
             menu = read_menu(f)
             if retry:
                 retry(f if menu is None else None)
-            if menu and menu.consistent:
+            if menu:
                 if previous is not None and read_menu(previous) == menu:
+                    if not menu.available(step.level):
+                        raise RuntimeError(f"OD{step.level} 不可选，未改用其他等级")
                     point = selection_point(previous, f, step.level)
                     selected = self.click_checked(
-                        point, lambda img: read_menu(img) == menu
+                        point, lambda img: read_menu(img) == menu, key=str(step.level)
                     )
                     self.wait_frame(
                         lambda img: read_menu(img) is None, 8, retry=selected
@@ -523,22 +575,53 @@ class AxisLive:
             self.wait(0.12)
 
     def open_panel(self, slot):
-        self.command(expected=self.order)
-        retry = self.click_checked(
-            SLOTS[slot],
-            lambda img: (
-                command_page(img)
-                and not panel(img)
-                and read_menu(img) is None
-                and self.images.order(img) == self.order
-            ),
-            hold=0.10,
-        )
+        before = self.command(expected=self.order)
+        key = str(slot + 1)
+        version = self.version
+
+        def unchanged(frame):
+            return manual_command(frame) and self.images.order(frame) == self.order
+
+        retry = self.click_checked(SLOTS[slot], unchanged, hold=0.10, key=key)
         self.wait(0.38)
-        return self.wait_party(panel, self.order, timeout=8, retry=retry)
+        seen_panel = False
+        original = True
+
+        def opened(frame):
+            nonlocal seen_panel
+            if not panel(frame):
+                return False
+            seen_panel = True
+            return not self.confirm_key or portrait_focus(frame, front_only=True) == slot
+
+        def observe_panel(frame):
+            nonlocal original
+            # 数字键在技能页会换位。后台只记录响应，不重发、不请求焦点。
+            if not original:
+                return
+            if (frame is None or seen_panel or self.version != version
+                    or not unchanged(frame) or not same_front_sp(before, frame)
+                    or not unchanged_digits(before[445:480, 90:180], frame[445:480, 90:180], 0.80)):
+                original = False
+                return
+
+        def failed():
+            if seen_panel:
+                return RuntimeError(f"已看到技能页，但未确认第 {key} 位头像的选中光圈")
+            if original:
+                return RuntimeError(
+                    f"发送主键盘上排数字 {key} 未打开技能页，仍在原指令页，已停止补发"
+                )
+            return RuntimeError(f"发出数字 {key} 后画面发生变化，未确认技能页，已停止补按")
+
+        background = self.cfg.foreground_keys
+        return self.wait_party(
+            opened, self.order, timeout=8, retry=observe_panel if background else retry,
+            timeout_error=failed if background else None,
+        )
 
     def ready(self, step):
-        self.command(step.turn)
+        self.command()
         for a, b, after in swaps(self.order, step.front):
             self.log(f"调整站位 {a + 1} ↔ {b + 1}")
             original = self.open_panel(a)
@@ -549,9 +632,13 @@ class AxisLive:
                     and self.images.order(img) == self.order
                     and similarity(original[85:345, 15:310], img[85:345, 15:310]) > 0.82
                 ),
+                key=str(b + 1),
             )
             self.wait(0.45)
-            self.command(expected=after, retry=retry)
+            if self.confirm_key:
+                self.wait_party(manual_command, after, timeout=8)
+            else:
+                self.command(expected=after, retry=retry)
         if self.order[:3] != step.front:
             raise RuntimeError("前排未就位")
 
@@ -563,6 +650,16 @@ class AxisLive:
             point = locate_button(frame)
             if point is None or self.images.order(frame) != self.order:
                 raise RuntimeError(f"{self.step.label} · 按钮或队伍已变化，未点击")
+            if self.confirm_key:
+                if point == SIDE_POINT:
+                    self.key("Alt")
+                else:
+                    focus = LIMITER_FOCUS if point == LIMITER_POINT else FORM_FOCUS
+                    frame = self.focus_control(frame, focus)
+                    if locate_button(frame) != point:
+                        raise RuntimeError("选中按钮后状态已变化，未确认")
+                    self.key(self.confirm_key)
+                return frame
             if self.click(point, clicks):
                 return frame
             self.wait(0.18)
@@ -688,34 +785,15 @@ class AxisLive:
         self.log("已确认右侧技能按钮消失或次数减少")
 
     def panel_key(self, *, cancel=False):
+        if self.confirm_key:
+            return self.key("Backspace" if cancel else "Down")
         self.wait()
         if self.control.version != self.version:
             raise RuntimeError("技能页按键前画面已失效")
-        if self.cfg.use_mouse or (
-            self.cfg.restore_cursor and foreground() == self.window.hwnd
-        ):
-            self.window.check()
-            if foreground() != self.window.hwnd:
-                raise RuntimeError("前台游戏失焦，未发送技能页按键")
-            skill_key(False, cancel=cancel)
-            try:
-                # 暂停也必须先释放按键，避免持续按住而跳过整页。
-                sleep(0.065)
-            finally:
-                skill_key(True, cancel=cancel)
-        else:
-            if self.cfg.enhanced:
-                self.window.ready()
-                self.window.activate()
-                self.window.ready()
-            self.window.check()
-            vk, flags = (0x08, 0x000E0001) if cancel else (0x28, 0x01500001)
-            self.window.post(0x100, vk, flags)
-            try:
-                sleep(0.065)
-            finally:
-                self.window.check()
-                self.window.post(0x101, vk, flags | 0xC0000000)
+        press_key(
+            self.window, "Backspace" if cancel else "Down",
+            background=not self.cfg.use_mouse, follow_focus=self.cfg.restore_cursor,
+        )
 
     def down(self):
         self.panel_key()
@@ -741,9 +819,9 @@ class AxisLive:
         self.log("已确认游戏前台和队伍，继续核对技能列表")
         return fresh
 
-    def save_paging_failure(self, before, after, index):
+    def save_paging_failure(self, before, after, name):
         # 上下分别为本次翻页尝试前后，仅保留技能列表。
-        path = ROOT / "diagnostics" / "last_skill_paging.png"
+        path = USER_ROOT / "diagnostics" / "last_skill_paging.png"
         try:
             path.parent.mkdir(exist_ok=True)
             pair = cv2.vconcat([f[130:510, 350:1260] for f in (before, after)])
@@ -752,16 +830,79 @@ class AxisLive:
                 raise ValueError("无法编码技能列表截图")
             path.write_bytes(data.tobytes())
             self.log(
-                f"第 {index} 项翻页失败 · 选中行 {scan_focus(before)} → "
+                f"「{name}」翻页失败 · 选中行 {scan_focus(before)} → "
                 f"{scan_focus(after)} · 翻页前后截图 {path}"
             )
         except (OSError, ValueError, cv2.error) as exc:
             self.log(f"未能保存翻页诊断图 · {exc}")
 
-    def scroll_skill(self, previous, index):
+    def move_focus(self, before, direction="Down"):
+        """移动一个焦点。前台键盘仅在确认焦点仍停在原位时有限重试。"""
+        start = scan_focus(before)
+        attempts = MAX_ATTEMPTS if self.confirm_key and self.cfg.foreground_keys else 1
+
+        def changed(frame):
+            if not panel(frame) or self.images.order(frame) != self.order:
+                return False
+            if similarity(before[85:345, 15:310], frame[85:345, 15:310]) < 0.82:
+                raise RuntimeError("方向键操作后角色面板已改变")
+            focus = scan_focus(frame)
+            return focus is not None and (focus != start or not same_page(frame, before))
+
+        for attempt in range(1, attempts + 1):
+            self.key(direction)
+            self.wait(0.25)
+            try:
+                return self.wait_frame(
+                    changed, timeout=3, identity=scan_focus,
+                    timeout_error=lambda: DirectionNotMoved(
+                        f"{self.step.label} · 未确认 {direction} 后的焦点变化"
+                    ),
+                )
+            except DirectionNotMoved as error:
+                if attempts == 1:
+                    raise
+                # 先重读稳定画面。若焦点已移动就直接采用，不能再补发一次。
+                fresh = self.wait_frame(panel, 3)
+                if not panel(fresh) or self.images.order(fresh) != self.order:
+                    raise RuntimeError("方向键操作后技能页或队伍已改变，未继续重发")
+                if similarity(before[85:345, 15:310], fresh[85:345, 15:310]) < 0.82:
+                    raise RuntimeError("方向键操作后角色面板已改变")
+                if changed(fresh):
+                    return fresh
+                if scan_focus(fresh) != start:
+                    raise RuntimeError("方向键后未确认焦点仍在原位置，未继续重发")
+                if attempt == attempts:
+                    raise RuntimeError(
+                        f"前台键盘已发送 {attempts} 次 {direction}，未确认焦点变化，已停止"
+                    ) from error
+                self.log(
+                    f"{self.step.label} · 前台键盘 {direction} 未确认移动，"
+                    f"重试 {attempt + 1}/{attempts}"
+                )
+                before = fresh
+
+    def focus_control(self, frame, wanted):
+        person = self.doc["team"]["members"][self.step.actor - 1]
+        for _ in range(len(person["skills"]) + len(PANEL_CONTROLS) + 1):
+            if scan_focus(frame) == wanted:
+                return frame
+            frame = self.move_focus(frame)
+        raise RuntimeError(f"未选中{PANEL_CONTROLS.get(wanted, '默认行动')}，未按确定")
+
+    def scroll_skill(self, previous, name):
+        """沿用后台点击复位的 Down 推进、画面核对与有限重试。
+
+        前台键盘在发键前切回游戏并使用前台扫描码；仍未确认时按尝试上限停止。
+        """
         initial = previous
+        keyboard = bool(self.confirm_key)
         for attempt in range(1, MAX_ATTEMPTS + 1):
-            background = self.cfg.restore_cursor and foreground() != self.window.hwnd
+            background = (
+                not keyboard
+                and self.cfg.restore_cursor
+                and foreground() != self.window.hwnd
+            )
             frame = self.down()
             if self.images.order(frame) != self.order:
                 raise RuntimeError("技能翻页后队伍不匹配")
@@ -782,15 +923,20 @@ class AxisLive:
                         return fresh
                     frame = fresh
                 self.log(
-                    f"第 {index} 项技能尚未定位，重试翻页 {attempt + 1}/{MAX_ATTEMPTS}"
+                    f"技能「{name}」尚未定位，重试翻页 {attempt + 1}/{MAX_ATTEMPTS}"
                 )
             previous = frame
-        self.save_paging_failure(initial, frame, index)
+        self.save_paging_failure(initial, frame, name)
+        if keyboard:
+            raise RuntimeError(
+                f"前台键盘已发送 {MAX_ATTEMPTS} 次 Down，未确认技能列表移动，"
+                "已停止"
+            )
         if not self.cfg.use_mouse and not self.cfg.restore_cursor:
             raise RuntimeError(
                 "窗口按键消息未能翻页，请改用「后台点击复位」或「前台鼠标」"
             )
-        raise Recover(f"技能列表多次翻页未生效 · 第 {index} 项 · {self.cfg.input_mode}")
+        raise Recover(f"技能列表多次翻页未生效 · 「{name}」 · {self.cfg.input_mode}")
 
     def action_panel(self, step):
         if self.order[:3] != step.front or step.actor not in step.front:
@@ -824,37 +970,46 @@ class AxisLive:
 
     def skill(self, step):
         person = self.doc["team"]["members"][step.actor - 1]
-        item = next(v for v in person["skills"] if v["skill"] == step.skill)
+        item = named_skill(person, step.name)
         ref = self.action_panel(step)
         # 两个专属技能由游戏自动切形态。旧队伍没有预览时也能在选技能前补录。
         if changes_portrait(person) and step.name in KAREN_FORMS and change_visible(ref):
             self.images.add_change_portrait(step.actor, change_preview(ref))
             self.log(f"「{step.name}」由游戏自动切至{KAREN_FORMS[step.name]}形态")
-        index = item["index"]
+        # 向下遍历最多一圈，包含默认行动和可能取得焦点的面板开关。
+        limit = len(person["skills"]) + 1 + len(PANEL_CONTROLS)
         f = ref
-        for count in range(len(person["skills"]) + 2):
+        for count in range(limit + 1):
             if similarity(ref[85:345, 15:310], f[85:345, 15:310]) < 0.82:
                 raise RuntimeError("翻页时角色面板已改变")
             found = locate(self.images, f, person, item)
             if found:
                 line, current = found
-                if count or index > 3:
-                    self.log(f"已定位「{current}」· 第 {index} 项 · 屏幕第 {line} 行")
+                if self.confirm_key and scan_focus(f) != line and (current != step.name or usable(f, line)):
+                    if count == limit:
+                        raise RuntimeError(f"未能将焦点移到「{step.name}」，未按确定")
+                    focus = scan_focus(f)
+                    f = self.move_focus(f, "Up" if focus and focus > line else "Down")
+                    continue
+                self.log(f"已按名称定位「{current}」· 屏幕第 {line} 行")
                 break
-            if count == 0:
+            if count == 0 and self.confirm_key:
+                self.log(f"查找「{step.name}」· {self.cfg.axis_input}")
+            elif count == 0:
                 channel = (
-                    "前台方向键"
-                    if self.cfg.use_mouse
+                    "前台方向键" if self.cfg.use_mouse
                     or (self.cfg.restore_cursor and foreground() == self.window.hwnd)
                     else "窗口按键消息"
                 )
                 self.log(
-                    f"查找「{step.name}」· 第 {index} 项 · {self.cfg.input_mode} · {channel}"
+                    f"查找「{step.name}」· {self.cfg.input_mode} · {channel}"
                 )
-            if count == len(person["skills"]) + 1:
+            if count == limit:
                 raise RuntimeError(f"遍历后未找到「{step.name}」，请检查角色技能列表")
-            f = self.scroll_skill(f, index)
-        names = [form["name"] for form in item["forms"]]
+            # 目标不在可见行时，两种输入方式共用逐次 Down、核对画面和有限重试。
+            # 前台键盘已在发键前取得前台，因此这里只负责每次推进后的确认。
+            f = self.scroll_skill(f, step.name)
+        names = skill_names(person)
         if current != step.name:
             score, point = switch_icon(f, line, template("switch"))
             if score < 0.81:
@@ -867,7 +1022,9 @@ class AxisLive:
                     and self.images.visible_name(img, step.actor, line, names)
                     == current
                     and switch_icon(img, line, template("switch"))[0] >= 0.81
+                    and (not self.confirm_key or scan_focus(img) == line)
                 ),
+                key="Tab",
             )
             self.wait(0.80)
             f = self.wait_frame(
@@ -881,20 +1038,14 @@ class AxisLive:
             )
         now = self.capture()
 
-        def same_form(image):
-            return (
-                not any(form.get("element") for form in item["forms"])
-                or self.images.visible_name(image, step.actor, line, names) == step.name
-            )
-
         def same_skill(img):
             return (
                 panel(img)
                 and self.images.order(img) == self.order
                 and skill_offset(img) == skill_offset(f)
-                and same_form(img)
                 and similarity(ref[85:345, 15:310], img[85:345, 15:310]) >= 0.82
                 and similarity(title_strip(f, line), title_strip(img, line)) >= 0.87
+                and self.images.visible_name(img, step.actor, line, names) == step.name
             )
 
         if not same_skill(now):
@@ -910,13 +1061,15 @@ class AxisLive:
         x, y = ((710, 194), (690, 317), (669, 441))[line - 1]
         retry = self.click_checked(
             (x, y + skill_offset(now)),
-            lambda img: same_skill(img) and usable(img, line),
+            lambda img: same_skill(img) and usable(img, line)
+            and (not self.confirm_key or scan_focus(img) == line),
+            key=self.confirm_key,
         )
         self.wait(0.42)
         if step.target:
             retry, closed = self.target(step.target, retry)
             # 选人遮罩下也可能看得见「开始行动」。提示消失且站位稳定才算完成。
-            self.wait_party(closed, self.order, retry=retry)
+            self.wait_party(closed, self.order, retry=retry, timeout=10 if self.confirm_key else None)
         else:
             current = self.command(expected=self.order, retry=retry)
             if step.enemy:
@@ -927,10 +1080,14 @@ class AxisLive:
 
     def choose_default(self, step, ref):
         # 原技能的友方选人提示不适用于普攻，双体敌方目标仍然保留。
+        if self.confirm_key:
+            ref = self.focus_control(ref, 0)
         retry = self.click_checked(
             (158, 438),
             lambda f: panel(f) and self.images.order(f) == self.order
-            and similarity(ref[85:345, 15:310], f[85:345, 15:310]) >= 0.82,
+            and similarity(ref[85:345, 15:310], f[85:345, 15:310]) >= 0.82
+            and (not self.confirm_key or scan_focus(f) == 0),
+            key=self.confirm_key,
         )
         self.wait(0.42)
         current = self.command(expected=self.order, retry=retry)
@@ -951,10 +1108,14 @@ class AxisLive:
         if number not in bars:
             number = next(iter(bars))
             self.log(f"指定目标已不在场，改为攻击剩余的 {number} 号")
+        if self.confirm_key and (len(bars) == 1 or marked(frame, number)):
+            self.log(f"已锁定或只剩敌方 {number} 号，保持目标")
+            return
         x, y = bars[number]
         retry = self.click_checked(
             (x, y+49), lambda f: manual_command(f) and number in enemy_bars(f)
-            and not marked(f, number)
+            and not marked(f, number),
+            key="Q" if number == 1 else "E",
         )
         self.wait(0.2)
         self.wait_frame(lambda f: manual_command(f) and marked(f, number),
@@ -996,10 +1157,68 @@ class AxisLive:
             ),
         )
         self.log(f"选择友方目标 · {name} · 当前第 {slot + 1} 位头像")
-        verify = self.click_checked(point, selectable)
+        def verify_target(frame):
+            current = portrait_focus(frame)
+            return selectable(frame) and (
+                current == slot or (current is None and self.order[slot] == self.step.actor)
+            )
+
+        if self.confirm_key:
+            self.aim_ally(confirmed, slot, selectable)
+        verify = self.click_checked(
+            point, verify_target if self.confirm_key else selectable, key=self.confirm_key
+        )
         self.wait(0.4)
         # 局部识别命中时，command_page 已排除选人页，不必每帧全屏 OCR。
         return verify, manual_command if target_page(confirmed) else self.target_closed
+
+    def aim_ally(self, frame, slot, selectable):
+        # 默认从施放者起步，使用换位后的实际槽位，不按原编队编号计算。
+        origin = self.order.index(self.step.actor)
+        focus = portrait_focus(frame)
+        if focus is not None and focus != origin:
+            raise RuntimeError("友方初始焦点与施放者不符，未按确定")
+        direction = "Right" if slot > origin else "Left"
+        attempts = MAX_ATTEMPTS if self.confirm_key and self.cfg.foreground_keys else 1
+        for i in range(abs(slot - origin)):
+            expected = origin + (i + 1) * (1 if slot > origin else -1)
+            previous = origin + i * (1 if slot > origin else -1)
+            for attempt in range(1, attempts + 1):
+                self.key(direction)
+                self.wait(0.22)
+                # 尤其在后台，投递成功不代表游戏已处理方向键。禁止只按次数盲选。
+                def moved_to_target(image, pos=expected):
+                    return selectable(image) and portrait_focus(image) == pos
+
+                try:
+                    self.wait_frame(
+                        moved_to_target, timeout=3,
+                        timeout_error=lambda pos=expected: DirectionNotMoved(
+                            f"未确认友方焦点移至第 {pos + 1} 位，未按确定"
+                        ),
+                    )
+                    break
+                except DirectionNotMoved as error:
+                    if attempts == 1:
+                        raise
+                    fresh = self.wait_frame(selectable, timeout=3)
+                    current = portrait_focus(fresh)
+                    if current == expected:
+                        break
+                    if current != previous:
+                        raise RuntimeError(
+                            f"方向键后友方焦点位于第 {current + 1 if current is not None else '未知'} 位，"
+                            f"不在原位或目标第 {expected + 1} 位，未继续重发"
+                        ) from error
+                    if attempt == attempts:
+                        raise RuntimeError(
+                            f"前台键盘已发送 {attempts} 次 {direction}，"
+                            f"未确认友方焦点移至第 {expected + 1} 位，未按确定"
+                        ) from error
+                    self.log(
+                        f"选择友方目标 · {direction} 未确认焦点移动，"
+                        f"前台键盘重试 {attempt + 1}/{attempts}"
+                    )
 
     def action_timeout(self, before, frame, *, can_retry):
         def regions(image):
@@ -1008,7 +1227,7 @@ class AxisLive:
                 image[0:96, -220:], image[544:640, -220:],
             ])
 
-        path = ROOT / "diagnostics" / "last_axis_action.png"
+        path = USER_ROOT / "diagnostics" / "last_axis_action.png"
         try:
             path.parent.mkdir(exist_ok=True)
             comparison = cv2.hconcat([regions(before), regions(frame)])
@@ -1019,14 +1238,16 @@ class AxisLive:
             self.log(f"开始行动待复核 · {self.step.label} · 左侧点击前，右侧等待后 · {path}")
         except (OSError, ValueError, cv2.error) as exc:
             self.log(f"无法保存行动诊断图 · {exc}")
-        if self.cfg.use_mouse:
+        if self.confirm_key:
+            hint = f"请核对游戏的确定键是否为 {self.confirm_key}。"
+        elif self.cfg.use_mouse:
             hint = "请检查游戏是否在前台且无遮挡。"
         elif self.cfg.restore_cursor:
             hint = "请检查游戏与助手权限、窗口位置，或改用「前台鼠标」。"
         else:
             hint = "本机此前的后台消息未能触发操作，建议改用「后台点击复位」。"
         return ActionTimeout(
-            f"已用「{self.cfg.input_mode}」发送「开始行动」，6 秒后无法确认是否生效，停止补点。{hint}",
+            f"已用「{self.cfg.axis_input if self.confirm_key else self.cfg.input_mode}」发送「开始行动」，6 秒后无法确认是否生效，停止补点。{hint}",
             can_retry=can_retry,
         )
 
@@ -1035,66 +1256,15 @@ class AxisLive:
         if self.order[:3] != step.front:
             raise RuntimeError("开始行动前队伍已变化")
         clicks = ClickAttempts()
-        while not clicks.exhausted:
-            sent_version = self.version
-            try:
-                return self.submit(step, f, clicks)
-            except ActionTimeout as error:
-                if sent_version != self.version or f[448:474, 90:180].std() < 2:
-                    raise
-                turn = ocr_turn(f)
-                if not turn:
-                    self.log("无法确认提交前的 TURN，不补点")
-                    raise
-
-                current = None
-                stable = error.can_retry
-
-                def check_page(image):
-                    nonlocal stable
-                    matched = manual_command(image)
-                    stable = stable and matched
-                    return matched
-
-                def identify(image):
-                    nonlocal current, stable
-                    current = ocr_turn(image) if self.images.order(image) == self.order else None
-                    stable = stable and current == turn
-                    return current
-
-                loading = Loading(self.log)
-                latest = self.wait_frame(check_page, 5, identity=identify, loading=loading)
-                self.wait()
-                if self.control.version != sent_version:
-                    raise
-                if not step.level and current == turn + 1 == step.advance_to:
-                    self.log(f"连续两帧确认 T{turn} → T{current}，开始行动已生效，不补点")
-                    return
-                if not stable or loading.reported:
-                    self.log(f"行动复核 T{turn} → T{current}，未能确认一直停留在原指令页，不补点")
-                    raise
-                # OCR 期间游戏可能已响应。补点前重新取帧，并核对前排 SP 区域。
-                fresh = self.capture()
-                original = badge(f)
-                if (
-                    self.version != sent_version
-                    or not manual_command(fresh)
-                    or self.images.order(fresh) != self.order
-                    or original is None or original.queued
-                    or badge(latest) != original or badge(fresh) != original
-                    or not unchanged_digits(latest[448:474, 147:180], fresh[448:474, 147:180], 0.85)
-                    or not same_front_sp(f, fresh)
-                ):
-                    self.log(f"T{turn} 指令页、站位、OD 或前排 SP 未通过一致性检查，不补点")
-                    raise
-                if clicks.exhausted:
-                    raise Recover(f"开始行动 {clicks.sent} 次仍在 T{turn} 指令页")
-                self.log(
-                    f"确认仍在 T{turn}，重试开始行动 {clicks.sent + 1}/{clicks.limit}"
-                )
-                f = fresh
+        return self.submit(step, f, clicks)
 
     def start_action(self, before, clicks):
+        if self.confirm_key:
+            if not manual_command(before) or self.images.order(before) != self.order:
+                raise RuntimeError("未确认指令页与站位，未发送开始行动键")
+            self.key(self.confirm_key)
+            clicks.sent += 1
+            return
         # 定位被打断时未发按下消息。重新核实当前画面后才允许提交。
         waiting = False
         while True:
@@ -1177,7 +1347,7 @@ class AxisLive:
         # 前台模式事先将光标定位至入口。出现亮色后不再执行常规点击的移动等待。
         prepared = (
             self.window.prepare_click(ENTRY)
-            if isinstance(self.window, ForegroundWindow)
+            if not self.confirm_key and isinstance(self.window, ForegroundWindow)
             else None
         )
         worker = ThreadPoolExecutor(max_workers=1)
@@ -1220,7 +1390,7 @@ class AxisLive:
                         ):
                             raise RuntimeError(
                                 f"指令页持续显示 {now - returned_since:.1f} 秒，未确认后置 OD{level} "
-                                f"预约或选档菜单，已点击 {tracker.attempts} 次，未重复提交行动"
+                                f"预约或选档菜单，已尝试 {tracker.attempts} 次，未重复提交行动"
                             )
                     elif now - start >= 6.0:
                         raise self.action_timeout(before, f, can_retry=True)
@@ -1233,7 +1403,9 @@ class AxisLive:
                     # 以实际发送完成时间为准，给画面留出反馈时间，避免连续点击取消预约。
                     can_send = sent_at is None or now - sent_at >= 0.20
                     if tracker.update(f, now, level, allow_click=can_send):
-                        if prepared is None:
+                        if self.confirm_key:
+                            self.key("O")
+                        elif prepared is None:
                             if not self.click(ENTRY, od_clicks):
                                 tracker.attempts -= 1
                                 tracker.last_try = -100.0
@@ -1253,7 +1425,7 @@ class AxisLive:
                         checked = now
                     if tracker.queued:
                         self.log(
-                            f"已确认 OD 预约，累计点击 {tracker.attempts} 次，等待我方行动结束"
+                            f"已确认 OD 预约，累计操作 {tracker.attempts} 次，等待我方行动结束"
                         )
                         return
                 # 持续取帧，不在两帧间固定睡眠。

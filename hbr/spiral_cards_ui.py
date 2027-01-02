@@ -197,7 +197,7 @@ class CardEditor(tk.Toplevel):
         self.effect.config(
             text="多个关键词用空格分隔，例如「31C 结晶」。" if cards else ""
         )
-        self.related.config(text="先比优先级。同级优先选上位，满四张时优先换掉新卡的下位。")
+        self.related.config(text="刷新后无优先卡就弃置。同级优先选上位，满卡优先替换下位。")
         self.results.yview_moveto(0)
 
     def inspect(self, event):
