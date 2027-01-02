@@ -10,6 +10,37 @@ import numpy as np
 
 @skipUnless(sys.platform == "win32", "Win32 窗口适配器")
 class WindowSizeTests(TestCase):
+    def test_cancel_stale_click_after_positioning_does_not_use_attempt(self):
+        from hbr.background import BackgroundWindow
+        from hbr.feedback import ClickAttempts
+        from hbr.foreground import ForegroundWindow
+        from hbr.window import GameWindow
+
+        point = (1078, 90)
+        for cls in (GameWindow, BackgroundWindow, ForegroundWindow):
+            with self.subTest(cls=cls):
+                win = cls.__new__(cls)
+                win.check = win.ready = Mock(return_value=(1280, 720))
+                win.restore = False
+                win.post, win.activate, win.press = Mock(), Mock(), Mock()
+                win.prepare_click, win.check_target, win.click_prepared = Mock(), Mock(), Mock()
+
+                def stale():
+                    if cls is ForegroundWindow:
+                        win.prepare_click.assert_called_once_with(point)
+                        self.assertTrue(win.check_target.called)
+                    elif cls is BackgroundWindow:
+                        win.activate.assert_called_once()
+                    return False
+
+                attempts = ClickAttempts()
+                with patch("hbr.foreground.sleep"):
+                    self.assertFalse(attempts.send(win, point, Mock(), verify=stale))
+                self.assertEqual(attempts.sent, 0)
+                self.assertTrue(all(c.args[0] == 0x200 for c in win.post.call_args_list))
+                win.press.assert_not_called()
+                win.click_prepared.assert_not_called()
+
     def test_pixel_and_click_mapping_match_every_row_and_column(self):
         from hbr.window import SIZE, client_point, compatible_size, normalize_frame
 

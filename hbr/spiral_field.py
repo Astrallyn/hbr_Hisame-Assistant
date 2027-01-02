@@ -22,11 +22,16 @@ from .spiral_cards import (
     superior,
 )
 from .spiral_field_screen import (
-    ACTIVE_X, CENTERS, REFRESH_X, SUPPLY_Y, battle_settlement, read_scene,
+    ACTIVE_X, CENTERS, REFRESH_X, SUPPLY_Y, battle_settlement, close_cross, expanded_map, read_scene,
 )
 
 # 新卡确认页只比对标题；卡面和按钮在返回确认页时可能带有高亮动画。
 CONFIRM_TITLE_GUARD = (480, 65, 800, 103)
+
+
+SUMMARY_AUTO_WAIT = 3.0
+MAP_RECOVERY_WINDOW = 6.0
+MAP_CLOSE = (1225, 55)
 
 
 # 操作名、点击位置、点击前须再次匹配的文字区域。战斗奖励页无“继续”文字。
@@ -34,7 +39,7 @@ SETTLEMENT_STEPS = {
     "factor": ("领取战斗因子", (640, 451), (540, 338, 860, 382)),
     "crystal": ("领取开眼碎晶", (640, 451), (540, 338, 860, 382)),
     "battle_reward": ("确认战斗奖励", (640, 450), (83, 128, 232, 165)),
-    "crystal_summary": ("关闭有色结晶持有情况", (1078, 90), (530, 70, 750, 111)),
+    "crystal_summary": ("请求关闭有色结晶持有情况", (1078, 90), (530, 70, 750, 111)),
     "energy_empty": ("确认能量用尽", (640, 553), (550, 318, 730, 363)),
 }
 
@@ -110,10 +115,12 @@ def save_card_error(frame, log, *, replacing=False):
         log(f"选卡诊断图 · {path}")
 
 
-def still_visible(driver, version, frame, box):
+def still_visible(driver, version, frame, box, *, close_at=None):
     """点击前核对当前弹窗的固定文字，拒绝向已经恢复跑图的画面发送旧点击。"""
     latest = Loading(driver.log).read(driver.window.capture)
     if latest is None or driver.control.version != version:
+        return False
+    if close_at is not None and not close_cross(latest, close_at):
         return False
     x1, y1, x2, y2 = box
     a = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
@@ -429,6 +436,8 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
     auto_batch = False
     auto_drops = 0
     energy_action = None
+    summary_wait = None
+    map_recovery = None
     error = "未识别到梦幻螺旋局内画面"
     deadline = control.elapsed() + cfg.timeout
     card_deadline = 0
@@ -443,11 +452,15 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
         last_action = last_kind = last_card_frame = None
         card_deadline = 0
 
-    def guarded_send(label, point, delay=0.65):
-        if not still_visible(driver, version, frame, guard):
+    def guarded_send(label, point, delay=0.65, *, closing=False):
+        def verify():
+            return still_visible(driver, version, frame, guard, close_at=point if closing else None)
+
+        if (closing and not close_cross(frame, point)) or not verify():
             driver.log("游戏画面已变化，跳过旧点击 · " + label)
             return False
-        return send(label, point, delay)
+        # 前台定位和后台激活都可能耗时，实际按下前再核对一次。
+        return send(label, point, delay, verify=verify if closing else None)
 
     def reward_send(label, point):
         nonlocal last_action, reward_seen, reward_misses
@@ -464,13 +477,13 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
         control.wait(0.2)
         return True
 
-    def send(label, point, delay=0.65):
+    def send(label, point, delay=0.65, *, verify=None):
         nonlocal last_action, attempts
         if last_action != label:
             last_action, attempts = label, ClickAttempts()
         if attempts.exhausted:
             raise RuntimeError(f"多次操作后画面未切换 · {label}")
-        if not attempts.send(driver.window, point, driver.log):
+        if not attempts.send(driver.window, point, driver.log, verify=verify):
             return False
         driver.log("梦幻螺旋 · " + label)
         extend()
@@ -479,6 +492,7 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
 
     for version, frame, screen in frames(driver, combat):
         if frame is not None and screen is None:
+            summary_wait = map_recovery = None
             # combat.poll 已接管战斗或过场，可能完全跳过常规跑图帧。
             # 黑屏加载时 frame 为 None，不应解除同一次储备、弃置的防重保护。
             if pickup.reward_seen:
@@ -506,13 +520,46 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
                 )
             raise RuntimeError(error)
         if screen is None:
+            summary_wait = None
             continue
+        # 统计页 × 与跑图小地图重叠。仅处理本次点击后紧接着出现的地图，
+        # 不把展开地图当作已回迷宫，不推进场次或重新选择战斗轴。
+        if map_recovery is not None:
+            sent_version, until = map_recovery
+            if version != sent_version or control.elapsed() > until or last_kind != "crystal_summary":
+                map_recovery = None
+            elif expanded_map(screen.words):
+                guard = (48, 125, 200, 163)
+                error = "结晶统计后地图已展开，未能确认收起，请手动关闭地图"
+                if guarded_send("请求收起结晶统计后展开的地图", MAP_CLOSE, closing=True):
+                    map_recovery = None
+                    summary_wait = None
+                    last_kind = "expanded_map"
+                continue
         settlement = battle_settlement(screen.words) if combat else None
+        if settlement != "crystal_summary":
+            summary_wait = None
+            if settlement:
+                map_recovery = None
         if settlement:
             reward_seen = None
             reward_misses = 0
             label, point, guard = SETTLEMENT_STEPS[settlement]
             error = f"等待{label}超时"
+            if settlement == "crystal_summary":
+                # 不阻塞轮询，AUTO 自行翻页时可立即接管下一页或下一战。
+                if last_kind != settlement:
+                    last_kind, last_action = settlement, None
+                    deadline = control.elapsed() + SUMMARY_AUTO_WAIT + cfg.timeout
+                if summary_wait is None or summary_wait[0] != version:
+                    summary_wait = (version, control.elapsed() + SUMMARY_AUTO_WAIT)
+                    continue
+                if control.elapsed() < summary_wait[1]:
+                    continue
+                if guarded_send(label, point, 0, closing=True):
+                    map_recovery = (version, control.elapsed() + MAP_RECOVERY_WINDOW)
+                    control.wait(0.9)
+                continue
             if settlement != last_kind:
                 # 正常 AUTO 会自行跳过短暂奖励页。等待动画后必须再次确认画面。
                 last_kind, last_action = settlement, None
@@ -535,6 +582,7 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
             continue
         reward = popup(screen.words)
         if reward:
+            map_recovery = None
             if combat:
                 combat.field_seen("潜能提示")
             unique, duplicate = reward
@@ -581,6 +629,7 @@ def assist(driver, once=False, skills=None, *, combat=None, handle_scene=None):
         swap = combat.boss_swap if combat else None
         scene = read_scene(frame, screen, auto_cards=auto_cards and not swap, track_active=track_active)
         if scene.kind != "unknown":
+            map_recovery = None
             reward_seen = None
             reward_misses = 0
         elif last_kind in SETTLEMENT_STEPS or last_kind == "talent":

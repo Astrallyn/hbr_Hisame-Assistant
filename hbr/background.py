@@ -105,19 +105,22 @@ class BackgroundWindow(GameWindow):
                 raise RuntimeError("原游戏窗口已失效，停止投递")
             self.post(WM_LBUTTONUP, 0, point)
 
-    def click(self, xy, *, hold=HOLD_SECONDS):
-        return self.at_point(xy, lambda point: self.press(point, hold))
+    def click(self, xy, *, hold=HOLD_SECONDS, verify=None):
+        return self.at_point(xy, lambda point: self.press(point, hold), verify=verify)
 
     def scroll(self, xy, ticks):
         scroll = super().scroll
         return self.at_point(xy, lambda _: scroll(xy, ticks))
 
-    def at_point(self, xy, perform):
+    def at_point(self, xy, perform, *, verify=None):
         size = self.ready()
         x, y = client_point(xy, size)
         if self.restore and manual_input():
             raise CursorMoved("检测到手动按键，暂不定位")
         self.activate()
+        # 激活通知可能阻塞，等它返回再验证即将自动消失的目标。
+        if verify is not None and not verify():
+            return False
         current = self.ready()
         if current != size:
             x, y = client_point(xy, current)

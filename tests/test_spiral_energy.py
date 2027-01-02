@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import cv2
 import numpy as np
 
 from hbr import settings
@@ -13,7 +14,7 @@ from hbr.settings import ENERGY_CONTINUE, ENERGY_RETREAT, ENERGY_STOP, Settings,
 from hbr.spiral_combat import Combat
 from hbr.spiral_cycle import Trip, execute
 from hbr.spiral_field import assist
-from hbr.spiral_field_screen import battle_settlement
+from hbr.spiral_field_screen import battle_settlement, close_cross, expanded_map
 from hbr.spiral_rewards import popup
 from hbr.spiral_team import SpiralTeam
 from hbr.vision import Screen
@@ -32,6 +33,7 @@ CONVERSION = screen(("获得了新的潜在天赋", 640, 216), ("×1", 781, 398)
 RESULT = screen(("战斗奖励", 111, 33), ("获取讨伐分数", 158, 145), ("获取GP", 129, 248))
 SUMMARY = screen(("有色结晶持有情况", 639, 90),
                  ("集齐5个同色的有色结晶，即可获得讨伐分数奖励", 639, 129))
+MAP = screen(("梦幻螺旋", 59, 39), ("梦幻螺旋53F", 106, 144))
 EMPTY = screen(("能量", 80, 50), ("已将能量用尽", 641, 340), ("OK", 639, 553))
 FIELD = screen(("能量", 80, 50), ("持有卡片", 160, 106),
                ("讨伐分数", 997, 204), ("AUTO OFF", 464, 55))
@@ -58,6 +60,32 @@ class EnergyTests(TestCase):
     def points(self):
         return [c.args[0] for c in self.driver.window.click.call_args_list]
 
+    def timed_pages(self, *pages, battle=None):
+        """模拟扫描时间及定位期间的画面变化，只记录真正按下的位置。"""
+        self.pressed = []
+
+        def click(point, *, verify=None):
+            if verify and not verify():
+                return False
+            self.pressed.append(point)
+
+        def frames():
+            for now, view in pages:
+                self.driver.control.elapsed.return_value = now
+                frame = self.frame.copy()
+                if view in (SUMMARY, MAP):
+                    x, y = (1078, 90) if view is SUMMARY else (1225, 55)
+                    frame[y-25:y+26, x-25:x+26] = 0
+                    for dy in (-22, 22):
+                        cv2.line(frame, (x-22, y-dy), (x+22, y+dy), (235, 225, 249), 3)
+                self.driver.window.capture.return_value = frame
+                yield self.driver.control.version, frame, view
+
+        self.driver.window.click.side_effect = click
+        with patch("hbr.spiral_field.frames", return_value=frames()), \
+             patch("hbr.vision.recognize_line", return_value=("autooff", .99)):
+            return assist(self.driver, combat=battle or Combat(self.driver, {}))
+
     def test_pages_and_default_continue(self):
         self.play(FACTOR, FACTOR, RESULT, RESULT, EMPTY, FIELD)
         self.assertEqual(self.points(), [(640, 451), (640, 450), (640, 553), (464, 55)])
@@ -75,9 +103,10 @@ class EnergyTests(TestCase):
 
     def test_crystal_summary_before_energy_dialog(self):
         self.cfg.spiral_energy_before = ENERGY_STOP
-        result = self.play(RESULT, RESULT, SUMMARY, SUMMARY, EMPTY, FIELD)
+        result = self.timed_pages((1, RESULT), (2, RESULT), (3, SUMMARY),
+                                  (6, SUMMARY), (7, EMPTY), (8, FIELD))
         self.assertIn("停在地图", result)
-        self.assertEqual(self.points(), [(640, 450), (1078, 90), (640, 553)])
+        self.assertEqual(self.pressed, [(640, 450), (1078, 90), (640, 553)])
 
     def test_summary_must_still_be_visible(self):
         self.assertIsNone(battle_settlement(SUMMARY.words[:1]))
@@ -85,9 +114,60 @@ class EnergyTests(TestCase):
         self.assertIsNone(battle_settlement(screen(("有色结晶", 1194, 215)).words))
         self.play(SUMMARY, EMPTY)
         self.assertEqual(self.points(), [(640, 553)])
-        self.driver.window.capture.return_value = 255 - self.frame
-        self.play(SUMMARY, SUMMARY)
+        self.driver.window.capture.side_effect = [255 - self.frame]
+        self.timed_pages((1, SUMMARY), (4, SUMMARY))
         self.assertEqual(self.points(), [(640, 553)])
+
+    def test_auto_dismisses_summary_without_click(self):
+        self.timed_pages((1, SUMMARY), (2.9, SUMMARY), (3.5, FIELD))
+        self.assertEqual(self.pressed, [(464, 55)])
+
+    def test_fading_cross_at_mouse_down_cancels_click(self):
+        def capture():
+            latest = self.driver.window.capture.return_value.copy()
+            if self.driver.window.capture.call_count == 2:
+                latest[64:116, 1052:1104] //= 2  # 标题未变，× 正在消失
+            return latest
+
+        self.driver.window.capture.side_effect = capture
+        self.timed_pages((1, SUMMARY), (4, SUMMARY), (5, MAP))
+        self.assertEqual(self.driver.window.capture.call_count, 2)
+        self.assertEqual(self.pressed, [])
+
+    def test_recover_map_only_after_summary_count_fight_once(self):
+        trip = Trip(self.driver, {}, None)
+        trip.started = 0
+        self.timed_pages((1, SUMMARY), (4, SUMMARY), (5, MAP), (6, MAP), (7, FIELD), battle=trip)
+        self.assertEqual(self.pressed, [(1078, 90), (1225, 55), (464, 55)])
+        self.assertEqual(trip.done, 1)
+
+    def test_unrelated_maps_and_incomplete_labels(self):
+        self.assertFalse(expanded_map(MAP.words[:1]))
+        self.assertFalse(expanded_map(MAP.words[1:]))
+        self.assertFalse(close_cross(self.frame, (1225, 55)))
+        self.timed_pages((1, MAP), (2, SUMMARY), (5, SUMMARY), (12, MAP))
+        self.assertEqual(self.pressed, [(1078, 90)])
+        self.timed_pages((1, SUMMARY), (4, SUMMARY), (5, FIELD), (6, MAP))
+        self.assertEqual(self.pressed, [(1078, 90), (464, 55)])
+
+    def test_map_closing_cancelled_when_field_returns_during_ocr(self):
+        def capture():
+            if self.driver.window.capture.call_count > 2:
+                return self.frame
+            return self.driver.window.capture.return_value
+
+        self.driver.window.capture.side_effect = capture
+        self.timed_pages((1, SUMMARY), (4, SUMMARY), (6, MAP))
+        self.assertEqual(self.pressed, [(1078, 90)])
+
+    def test_pause_after_summary_cancels_map_recovery(self):
+        def wait(seconds=0):
+            if seconds == 0.9:
+                self.driver.control.version += 1
+
+        self.driver.control.wait.side_effect = wait
+        self.timed_pages((1, SUMMARY), (4, SUMMARY), (5, MAP))
+        self.assertEqual(self.pressed, [(1078, 90)])
 
     def test_crystals_and_blinking_talent_prompt(self):
         self.assertEqual(battle_settlement(CRYSTAL.words), "crystal")
