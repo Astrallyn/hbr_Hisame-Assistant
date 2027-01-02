@@ -86,11 +86,13 @@ class ForegroundWindow(GameWindow):
         finally:
             mouse_event(4)
 
-    def click(self, xy, *, hold=0.09):
+    def click(self, xy, *, hold=0.09, verify=None):
         pt=self.prepare_click(xy)
         for delay in (0.06, 0.06):
             sleep(delay)
             self.check_target(xy, pt)
+        if verify is not None and not verify():
+            return False
         self.click_prepared(xy,pt,hold)
 
     def check_target(self, xy, pt):

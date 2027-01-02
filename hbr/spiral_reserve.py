@@ -9,15 +9,35 @@ LIST_TITLE = (552, 61, 726, 102)
 HELD_BUTTON = (113, 90, 210, 121)
 REPLACE_TITLE = (337, 123, 941, 165)
 CENTERS = (302, 527, 752, 977)
+SECTION_HINTS = {
+    "发动中": ("这是已设为发动中的卡片", 980),
+    "储备": ("这是储备中的卡片", 1007),
+}
 
 
 def labels(screen):
     return [(canonical(t), x, y) for t, (x, y), score in screen.words if score >= 0.65]
 
 
-def heading(words, name):
-    return next((y for text, x, y in words
-                 if text == name and 210 <= x <= 290 and 145 <= y <= 610), None)
+def heading(words, name, frame, *, fallback_y=None):
+    """分区左侧的图标可能被 OCR 并入标题，用同一横条右侧的说明定位。"""
+    hint, hint_x = SECTION_HINTS[name]
+    for text, x, y in words:
+        if not 145 <= y <= 610:
+            continue
+        if text == name and 210 <= x <= 290:
+            return y
+        if text == hint and abs(x - hint_x) <= 40:
+            return y
+    # 两侧都未精确命中时，只把「本发动中」等疑似标题当作取景线索。
+    # 去掉左侧图标后必须重新读到完整标题，不能用卡片文字推断分区。
+    y = next((y for text, x, y in words
+              if 210 <= x <= 290 and 145 <= y <= 610 and text.endswith(name)), fallback_y)
+    if y is not None:
+        label, score = recognize_line(frame[y - 16:y + 16, 221:309])
+        if label == name and score >= 0.90:
+            return y
+    return None
 
 
 def read_row(words, y):
@@ -50,6 +70,7 @@ class BossSwap:
         self.action = None
         self.attempts = ClickAttempts()
         self.scrolls = 0
+        self.missing_top = 0
 
     def pause_route(self, frame, version):
         """尽早暂停，避免全屏识别期间走进 BOSS。"""
@@ -96,7 +117,8 @@ class BossSwap:
 
         d = self.driver
         if self.scrolls >= 4:
-            raise RuntimeError("附加效果卡列表未滚动到目标位置，请检查输入模式")
+            target = "储备区" if down else "发动区"
+            raise RuntimeError(f"附加效果卡列表滚动后仍未确认{target}，请检查列表位置与输入模式")
         # 优先点滚动条空白处。游戏未翻页时再向列表投递滚轮。
         if not self.scrolls:
             action = "滚动至储备区" if down else "返回发动区"
@@ -113,10 +135,19 @@ class BossSwap:
         d.control.wait(0.85)
 
     def inventory(self, words):
-        top, bottom = heading(words, "发动中"), heading(words, "储备")
         if self.stage in ("核对库存", "核对弃置"):
             return
+        bottom = heading(words, "储备", self.frame)
         if self.stage != "读取储备卡":
+            # 储备栏位于列表下沿时，发动栏已经在视野内。两栏相距约 374 像素。
+            expected = bottom - 374 if bottom is not None and 530 <= bottom <= 560 else None
+            top = heading(words, "发动中", self.frame, fallback_y=expected)
+            if top is None and expected is not None:
+                self.missing_top += 1
+                if self.missing_top >= 3:
+                    raise RuntimeError("附加效果卡列表已显示上部，但未能识别「发动中」标题，未继续滚动")
+                return
+            self.missing_top = 0
             if top is None:
                 # 发动后列表可能仍停在底部，先用滚动条返回上方。
                 if bottom:

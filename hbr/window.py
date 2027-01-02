@@ -234,10 +234,12 @@ class GameWindow:
         if not send(self.hwnd, message, key, param):
             raise c.WinError(c.get_last_error())
 
-    def click(self, xy, *, hold=0.055):
+    def click(self, xy, *, hold=0.055, verify=None):
         x, y = client_point(xy, self.check())
         point = (y << 16) | x
         self.post(0x200, 0, point)
+        if verify is not None and not verify():
+            return False
         self.post(0x201, 1, point)
         try:
             sleep(hold)

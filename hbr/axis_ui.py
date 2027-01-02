@@ -32,6 +32,7 @@ from .ui_kit import (
     Tooltip,
 )
 
+SKIP_DEFAULT = "默认行动/跳过"
 AXIS_GLOBAL_HINT = "只使用键盘，更加稳定，但需要保持前台"
 
 
@@ -672,10 +673,8 @@ class AxisEditor:
                 p.add_command(label="清空此位置", command=lambda: self.swap(i, pos, 0))
         else:
             person = store.member(self.doc, actor)
-            p.add_command(
-                label="默认   " + person["default"],
-                command=lambda: self.default(row, actor),
-            )
+            p.add_command(label=SKIP_DEFAULT, command=lambda: self.default(row, actor, False))
+            p.add_command(label=person["default"], command=lambda: self.default(row, actor, True))
             if "defaults" in row:
                 p.add_command(label="清空行动", command=lambda: self.pick(row, actor))
             p.add_separator()
@@ -706,8 +705,8 @@ class AxisEditor:
         self.changed()
         self.render()
 
-    def default(self, row, actor):
-        store.select_default(row, actor)
+    def default(self, row, actor, click):
+        store.select_default(row, actor, click=click)
         self.changed()
         self.render()
 
@@ -743,6 +742,8 @@ class AxisEditor:
             else:
                 row.get("limiters", {}).pop(key, None)
             self.changed()
+            if store.use_preselection(row, actor):
+                self.render()
 
         box.bind("<<ComboboxSelected>>", choose)
         box.bind("<MouseWheel>", lambda e: "break")
@@ -784,6 +785,8 @@ class AxisEditor:
                 else:
                     row.get("enemies", {}).pop(key, None)
                 self.changed()
+                if store.use_preselection(row, actor):
+                    self.render()
 
             box.bind("<<ComboboxSelected>>", choose_enemy)
             return
@@ -838,24 +841,26 @@ class AxisEditor:
                     desc = f"{row['moves'].index(move) + 1}  " + desc
                 top = label(cell, desc, 8, MUTED)
                 top.pack(fill="x")
-                bottom = label(
-                    cell,
-                    move["name"]
-                    if move
-                    else (
-                        person["default"]
-                        if store.is_default(row, actor)
-                        else "＋ 选择技能"
-                    ),
-                    10,
-                    TEAL if move else TEXT,
-                    True,
-                )
+                skip = store.use_preselection(row, actor)
+                if move:
+                    action = move["name"]
+                elif skip:
+                    action = SKIP_DEFAULT
+                elif store.is_default(row, actor):
+                    action = person["default"]
+                else:
+                    action = "＋ 选择技能"
+                bottom = label(cell, action, 10, TEAL if move else TEXT, True)
                 bottom.pack(fill="x")
-                if can_change(person):
-                    self.change_field(cell, row, actor)
-                self.target_field(cell, row, move, actor)
-                self.limiter_field(cell, row, actor)
+                if skip:
+                    Tooltip(bottom, "不打开行动面板。能行动时沿用游戏预选，不能行动时直接跳过。")
+                elif not move and store.is_default(row, actor):
+                    Tooltip(bottom, "打开行动面板，主动选择「" + person["default"] + "」。")
+                if not skip:
+                    if can_change(person):
+                        self.change_field(cell, row, actor)
+                    self.target_field(cell, row, move, actor)
+                    self.limiter_field(cell, row, actor)
                 for w in (cell, top, bottom):
                     w.config(cursor="hand2")
                     w.bind("<Button-1>", lambda e, t=i, k=pos: self.popup(e, t, k))

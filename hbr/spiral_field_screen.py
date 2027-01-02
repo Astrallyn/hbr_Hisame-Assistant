@@ -211,6 +211,32 @@ def identify_card(frame, cx, offset, title, text):
     return (key if agrees(key) else None), text
 
 
+def close_cross(frame, point):
+    """结晶统计和楼层地图的亮色 ×。四条斜线都应存在，排除亮背景及淡出帧。"""
+    x, y = point
+    bright = frame[y - 24:y + 25, x - 24:x + 25].min(axis=2) >= 195
+    if not 180 <= bright.sum() <= 800:
+        return False
+    offsets = np.arange(5, 22)
+    for dx in (-1, 1):
+        for dy in (-1, 1):
+            rows = 24 + dy * offsets
+            cols = 24 + dx * offsets
+            if bright[rows[:, None], cols[:, None] + np.arange(-3, 4)].any(axis=1).sum() < 14:
+                return False
+    return True
+
+
+def expanded_map(words):
+    """展开地图左栏有独立的标题和楼层行，区别于换层提示及跑图 HUD。"""
+    labels = [(canonical(t), x, y) for t, (x, y), s in words if s >= 0.90]
+    return (
+        any(t == "梦幻螺旋" and 30 <= x <= 100 and 24 <= y <= 52 for t, x, y in labels)
+        and any(re.fullmatch(r"梦幻螺旋\d{1,3}f", t) and 70 <= x <= 155 and 125 <= y <= 165
+                for t, x, y in labels)
+    )
+
+
 def battle_settlement(words):
     """战斗 AUTO 停止时可能逐页停留。与撤退后的整局结算分开。"""
     lines = [(canonical(t), x, y) for t, (x, y), score in words if score >= 0.82]

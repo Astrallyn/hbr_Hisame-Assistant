@@ -26,9 +26,15 @@ class ClickAttempts:
     def exhausted(self):
         return self.sent >= self.limit
 
-    def send(self, window, point, log, *, hold=None):
+    def send(self, window, point, log, *, hold=None, verify=None):
         try:
-            result = window.click(point) if hold is None else window.click(point, hold=hold)
+            kwargs = {} if hold is None else {"hold": hold}
+            if verify is not None:
+                kwargs["verify"] = verify
+            result = window.click(point, **kwargs)
+            if verify is not None and result is False:
+                log("按下前画面已变化，取消点击")
+                return False
         except CursorMoved:
             self.limit = INTERRUPTED_ATTEMPTS
             if not self.waiting:

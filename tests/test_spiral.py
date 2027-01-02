@@ -66,6 +66,66 @@ class AxisTests(TestCase):
         self.assertEqual((defaults[2].enemy, defaults[2].limiter), (0, True))
         self.assertTrue(all("通常攻击" in s.label for s in defaults))
 
+    def test_od_bonus3_extra_skips_idle_members_only(self):
+        self.doc["team"]["members"][0].update(character="瑞原 蓝娜", default="通常攻击")
+        self.doc["team"]["members"][2].update(character="七濑 七海", default="指挥行动")
+        self.row["od"] = "od3/Bonus1"
+        for extra in (False, False, True, True):
+            row = axis_store.blank([1, 2, 3])
+            row["extra"] = extra
+            axis_store.set_move(row, 2, name="凌空铁锤")
+            self.doc["turns"].append(row)
+        # 兼容显式 defaults 列表和无 defaults 的旧轴。
+        row["defaults"] = [1, 3]
+        steps = axis_store.executable(self.doc, self.db)
+        regular = [s for s in steps if "T1 od3/Bonus3" in s.label]
+        self.assertEqual([s.actor for s in regular if s.kind == "default"], [1, 3])
+        bonus = [s for s in steps if "追加回合 od3/Bonus3" in s.label]
+        self.assertEqual([s.kind for s in bonus], ["ready", "skill", "attack"] * 2)
+        self.assertIn("瑞原 蓝娜、七濑 七海", bonus[-1].label)
+        axis_store.select_default(row, 3, click=True)
+        last = axis_store.executable(self.doc, self.db)[-4:]
+        self.assertEqual([s.actor for s in last], [0, 2, 3, 0])
+        self.assertIn("指挥行动", last[2].label)
+
+    def test_skip_and_force_round_trip(self):
+        self.doc.update(name="默认行动测试", dual=True)
+        self.row.update(defaults=[1, 3], changes=[2], enemies={}, limiters={"2": False})
+        self.row.pop("kishin")
+        axis_store.set_move(self.row, 2, name="凌空铁锤")
+        self.row["enemies"]["2"] = 1
+        axis_store.select_default(self.row, 2, click=False)
+        axis_store.select_default(self.row, 3, click=True)
+        self.assertTrue(axis_store.use_preselection(self.row, 2))
+        self.assertFalse(axis_store.has_controls(self.row, 2))
+        with TemporaryDirectory() as folder:
+            path = axis_store.save(self.doc, self.db, folder=Path(folder))
+            doc = axis_store.decode(read_json(path), None, self.db)
+        steps = axis_store.executable(doc, self.db)
+        self.assertEqual([(s.kind, s.actor) for s in steps],
+                         [("ready", 0), ("default", 1), ("default", 3), ("attack", 0)])
+        axis_store.set_move(self.row, 2, name="凌空铁锤")
+        self.assertNotIn("2", self.row["default_clicks"])
+        axis_store.change_actor(self.doc, 0, 2, 4)
+        self.assertNotIn("default_clicks", self.row)
+
+    def test_extra_preserves_controls_and_side_skill(self):
+        self.doc["dual"] = True
+        row = axis_store.blank([1, 2, 3])
+        row.update(extra=True, side_skill=1, limiters={"1": False}, changes=[2], enemies={"3": 2})
+        self.doc["turns"].append(row)
+        steps = [s for s in axis_store.executable(self.doc, self.db) if "追加回合" in s.label]
+        self.assertEqual([s.kind for s in steps],
+                         ["ready", "change", "side", "default", "default", "default", "attack"])
+        self.assertIs(steps[3].limiter, False)
+        self.assertEqual(steps[5].enemy, 2)
+
+    def test_bad_default_clicks_rejected(self):
+        for value in ([], {"4": False}, {"1": 1}, {"2": False}):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "默认行动"):
+                self.row["default_clicks"] = value
+                axis_store.executable(self.doc, self.db)
+
     def test_kishin_and_default_or_swap(self):
         axis_store.select_default(self.row, 2)
         axis_store.change_actor(self.doc, 0, 1, 3)
@@ -338,6 +398,59 @@ class ReserveTests(TestCase):
                   (catalog()[313000107].effect, 302, 430), ("没有储备中的卡片", 630, 607))
         self.driver.window.click.assert_called_with((1150, 81))
         self.assertTrue(self.show(Scene("field", auto="off")))
+
+    def test_verify_last_reserve_when_icon_merges_into_active_heading(self):
+        self.swap.stage = "核对发动结果"
+        self.swap.count = 1
+        self.swap.active = (313000008, 313000003, 313000107, 313000069)
+        self.swap.incoming = 313000023
+        self.swap.scrolls = 4
+        # 实机画面：最后一张储备卡发动后，左侧闪光图标被读成「本」。
+        words = [
+            ("附加效果卡列表", 641, 81), ("本发动中", 245, 170),
+            ("这是已设为发动中的卡片", 980, 169), ("储备", 252, 545),
+            ("没有储备中的卡片", 631, 606),
+            ("敌方雷属性抗性降低", 301, 429), ("200%", 302, 451),
+            ("敌方雷属性抗性降低", 527, 430), ("100%", 527, 451),
+            ("暴击率与暴击伤害", 752, 430), ("+100%", 752, 450),
+        ]
+        # 即便储备区显示为空，也要确认新卡已出现在发动区。
+        self.show(Scene("unknown"), *words)
+        self.driver.window.click.assert_not_called()
+        self.assertEqual(self.swap.count, 1)
+        self.show(Scene("unknown"), *words, ("技能攻击力+100%", 977, 440))
+        self.driver.window.scroll.assert_not_called()
+        self.driver.window.click.assert_called_once_with((1150, 81))
+        self.assertEqual(self.swap.count, 2)
+        self.assertEqual(self.swap.cards.ids, {313000008, 313000003, 313000069, 313000023})
+        self.assertTrue(self.show(Scene("field", auto="off")))
+
+    @patch("hbr.spiral_reserve.recognize_line", return_value=("发动中", .99))
+    def test_recheck_heading_without_icon(self, read):
+        self.show(Scene("unknown"), ("附加效果卡列表", 641, 81),
+                  ("本发动中", 245, 170), ("这是储备中的卡片", 1007, 545),
+                  (catalog()[313000107].effect, 302, 430))
+        self.assertEqual(read.call_args.args[0].shape, (32, 88, 3))
+        self.assertEqual(self.swap.stage, "读取储备卡")
+        self.driver.window.click.assert_called_once_with((1121, 614))
+
+    @patch("hbr.spiral_reserve.recognize_line", return_value=("发动中", .70))
+    def test_missing_active_heading_at_top_does_not_scroll(self, read):
+        words = [("附加效果卡列表", 641, 81), ("储备", 252, 545),
+                 ("这是已设为发动中的卡片", 640, 430)]
+        for _ in range(2):
+            self.show(Scene("unknown"), *words)
+        with self.assertRaisesRegex(RuntimeError, "未能识别「发动中」"):
+            self.show(Scene("unknown"), *words)
+        self.assertEqual(read.call_count, 3)
+        self.driver.window.scroll.assert_not_called()
+        self.driver.window.click.assert_not_called()
+
+    def test_real_bottom_still_scrolls_back_to_active(self):
+        self.swap.stage = "核对发动结果"
+        self.show(Scene("unknown"), ("附加效果卡列表", 641, 81),
+                  ("这是储备中的卡片", 1008, 277))
+        self.driver.window.click.assert_called_once_with((1121, 160))
 
     def test_resume_after_supply(self):
         for cycle, mode in ((False, "NORMAL"), (True, "FULL")):
