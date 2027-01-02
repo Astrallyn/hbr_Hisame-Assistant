@@ -339,6 +339,59 @@ class ReserveTests(TestCase):
         self.driver.window.click.assert_called_with((1150, 81))
         self.assertTrue(self.show(Scene("field", auto="off")))
 
+    def test_verify_last_reserve_when_icon_merges_into_active_heading(self):
+        self.swap.stage = "核对发动结果"
+        self.swap.count = 1
+        self.swap.active = (313000008, 313000003, 313000107, 313000069)
+        self.swap.incoming = 313000023
+        self.swap.scrolls = 4
+        # 实机画面：最后一张储备卡发动后，左侧闪光图标被读成「本」。
+        words = [
+            ("附加效果卡列表", 641, 81), ("本发动中", 245, 170),
+            ("这是已设为发动中的卡片", 980, 169), ("储备", 252, 545),
+            ("没有储备中的卡片", 631, 606),
+            ("敌方雷属性抗性降低", 301, 429), ("200%", 302, 451),
+            ("敌方雷属性抗性降低", 527, 430), ("100%", 527, 451),
+            ("暴击率与暴击伤害", 752, 430), ("+100%", 752, 450),
+        ]
+        # 即便储备区显示为空，也要确认新卡已出现在发动区。
+        self.show(Scene("unknown"), *words)
+        self.driver.window.click.assert_not_called()
+        self.assertEqual(self.swap.count, 1)
+        self.show(Scene("unknown"), *words, ("技能攻击力+100%", 977, 440))
+        self.driver.window.scroll.assert_not_called()
+        self.driver.window.click.assert_called_once_with((1150, 81))
+        self.assertEqual(self.swap.count, 2)
+        self.assertEqual(self.swap.cards.ids, {313000008, 313000003, 313000069, 313000023})
+        self.assertTrue(self.show(Scene("field", auto="off")))
+
+    @patch("hbr.spiral_reserve.recognize_line", return_value=("发动中", .99))
+    def test_recheck_heading_without_icon(self, read):
+        self.show(Scene("unknown"), ("附加效果卡列表", 641, 81),
+                  ("本发动中", 245, 170), ("这是储备中的卡片", 1007, 545),
+                  (catalog()[313000107].effect, 302, 430))
+        self.assertEqual(read.call_args.args[0].shape, (32, 88, 3))
+        self.assertEqual(self.swap.stage, "读取储备卡")
+        self.driver.window.click.assert_called_once_with((1121, 614))
+
+    @patch("hbr.spiral_reserve.recognize_line", return_value=("发动中", .70))
+    def test_missing_active_heading_at_top_does_not_scroll(self, read):
+        words = [("附加效果卡列表", 641, 81), ("储备", 252, 545),
+                 ("这是已设为发动中的卡片", 640, 430)]
+        for _ in range(2):
+            self.show(Scene("unknown"), *words)
+        with self.assertRaisesRegex(RuntimeError, "未能识别「发动中」"):
+            self.show(Scene("unknown"), *words)
+        self.assertEqual(read.call_count, 3)
+        self.driver.window.scroll.assert_not_called()
+        self.driver.window.click.assert_not_called()
+
+    def test_real_bottom_still_scrolls_back_to_active(self):
+        self.swap.stage = "核对发动结果"
+        self.show(Scene("unknown"), ("附加效果卡列表", 641, 81),
+                  ("这是储备中的卡片", 1008, 277))
+        self.driver.window.click.assert_called_once_with((1121, 160))
+
     def test_resume_after_supply(self):
         for cycle, mode in ((False, "NORMAL"), (True, "FULL")):
             with self.subTest(cycle=cycle, mode=mode):
