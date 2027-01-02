@@ -1,10 +1,11 @@
 """增益卡优先级编辑器。筛选只影响左侧，应用前保留任务原有的列表。"""
 
 from collections import Counter
+from copy import deepcopy
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from . import APP_NAME
+from . import APP_NAME, spiral_card_presets as preset_store
 from .spiral_cards import attack_percent, catalog, search, validate_priority, priority_groups, ranks, superior
 from .ui_kit import BG, CARD, MUTED, TEAL, button, card, font, frame, label, px
 
@@ -33,13 +34,15 @@ class CardEditor(tk.Toplevel):
     def __init__(self, root, priority, on_apply):
         self.cards = catalog()
         self.priority = priority_groups(priority)
+        self.original = deepcopy(self.priority)
         self.on_apply = on_apply
+        self.preset_rows = []
         super().__init__(root)
         self.wallpaper = False
         self.title(f"{APP_NAME} · 梦幻螺旋 · 增益卡优先级")
         self.transient(root)
-        self.minsize(px(920), px(560))
-        self.geometry(f"{px(1060)}x{px(660)}")
+        self.minsize(px(920), px(600))
+        self.geometry(f"{px(1060)}x{px(700)}")
         self.config(bg=root.appearance.color(BG))
         self.bind("<Escape>", lambda _: self.destroy())
 
@@ -70,6 +73,23 @@ class CardEditor(tk.Toplevel):
             picker.pack(side="left", padx=(0, px(8)))
             picker.bind("<<ComboboxSelected>>", self.filter_cards)
         button(filters, "重置筛选", self.reset).pack(side="left")
+
+        presets = frame(self, CARD, padx=px(16), pady=px(8))
+        presets.pack(fill="x")
+        label(presets, "优先度预设", 10, bold=True).pack(side="left")
+        self.preset = ttk.Combobox(
+            presets, state="readonly", width=22, font=font()
+        )
+        self.preset.pack(side="left", padx=(px(9), px(6)))
+        self.preset.bind("<<ComboboxSelected>>", self.select_preset)
+        self.preset_load = button(presets, "载入", self.load_preset, "secondary")
+        self.preset_load.pack(side="left")
+        self.preset_save = button(presets, "保存预设", self.save_preset, "secondary")
+        self.preset_save.pack(side="left", padx=(px(6), 0))
+        self.preset_delete = button(presets, "删除", self.delete_preset, "stop")
+        self.preset_delete.pack(side="left", padx=(px(6), 0))
+        self.preset_status = label(presets, "", 9, MUTED)
+        self.preset_status.pack(side="right")
 
         footer = frame(self, CARD, padx=px(16), pady=px(10))
         footer.pack(side="bottom", fill="x")
@@ -162,6 +182,7 @@ class CardEditor(tk.Toplevel):
         self.order.bind("<Delete>", lambda _: self.remove())
         self.query.trace_add("write", self.filter_cards)
         self.filter_cards()
+        self.refresh_presets()
         self.refresh_order()
         self.entry.focus_set()
         self.grab_set()
@@ -291,7 +312,146 @@ class CardEditor(tk.Toplevel):
             self.order.selection_set(key)
             self.order.focus(key)
             self.order.see(key)
+        self.preset_save.config(state="normal" if self.priority else "disabled")
         self.sync_buttons()
+
+    def describe_preset(self, row):
+        return f"{len(ranks(row['priority']))} 张 / {len(row['priority'])} 级"
+
+    def refresh_presets(self, select=None):
+        try:
+            rows = preset_store.listing()
+        except (OSError, ValueError) as exc:
+            self.preset_rows = []
+            self.preset["values"] = ()
+            self.preset.set("")
+            self.preset_load.config(state="disabled")
+            self.preset_delete.config(state="disabled")
+            self.preset_status.config(text="预设文件无法读取，原文件未改动")
+            messagebox.showwarning("读取预设失败", str(exc), parent=self)
+            return
+        self.preset_rows = rows
+        names = [row["name"] for row in rows]
+        self.preset["values"] = names
+        if select is None:
+            if self.preset.get() in names:
+                select = self.preset.get()
+            elif matching := next(
+                (row["name"] for row in rows if row["priority"] == self.priority), None
+            ):
+                select = matching
+            elif names:
+                select = names[0]
+        self.preset.set(select if select in names else "")
+        self.preset_load.config(state="normal" if names else "disabled")
+        self.preset_delete.config(state="normal" if names else "disabled")
+        if not names:
+            self.preset_status.config(
+                text="尚未保存预设；可把当前优先度保存下来复用。"
+            )
+            return
+        row = next((row for row in rows if row["name"] == self.preset.get()), None)
+        self.preset_status.config(
+            text=f"{self.describe_preset(row)} · 点击「载入」" if row else ""
+        )
+
+    def select_preset(self, _=None):
+        row = next(
+            (row for row in self.preset_rows if row["name"] == self.preset.get()),
+            None,
+        )
+        if row:
+            self.preset_status.config(
+                text=f"{self.describe_preset(row)} · 点击「载入」"
+            )
+
+    def save_preset(self):
+        if not self.priority:
+            return messagebox.showwarning(
+                "保存预设", "当前优先列表为空，请先添加增益卡。", parent=self
+            )
+        from tkinter.simpledialog import askstring
+
+        selected = next(
+            (row for row in self.preset_rows if row["name"] == self.preset.get()),
+            None,
+        )
+        suggested = (
+            selected["name"]
+            if selected and selected["priority"] == self.priority
+            else ""
+        )
+        name = askstring(
+            "保存优先度预设",
+            f"为当前优先列表命名（1–{preset_store.NAME_LIMIT} 个字符）",
+            initialvalue=suggested,
+            parent=self,
+        )
+        if name is None:
+            return
+        try:
+            name = preset_store.clean_name(name)
+            existing = next(
+                (
+                    row["name"]
+                    for row in self.preset_rows
+                    if row["name"].casefold() == name.casefold()
+                ),
+                None,
+            )
+            if existing and not messagebox.askyesno(
+                "覆盖预设",
+                f"已存在预设「{existing}」。\n是否用当前优先列表覆盖？",
+                parent=self,
+            ):
+                return
+            saved = preset_store.save(name, self.priority)
+        except (OSError, ValueError) as exc:
+            return messagebox.showwarning("保存预设", str(exc), parent=self)
+        self.refresh_presets(saved["name"])
+        self.preset_status.config(text=f"已保存预设「{saved['name']}」，应用后请保存配置。")
+
+    def load_preset(self):
+        name = self.preset.get()
+        if not name:
+            return
+        try:
+            row = preset_store.load(name)
+        except (OSError, ValueError) as exc:
+            return messagebox.showwarning("载入预设", str(exc), parent=self)
+        if row["priority"] == self.priority:
+            self.preset_status.config(text=f"当前已是预设「{row['name']}」的优先度")
+            return
+        if self.priority != self.original and not messagebox.askyesno(
+            "载入预设",
+            "当前有尚未应用的修改，载入预设会替换这些修改。\n是否继续？",
+            parent=self,
+        ):
+            return
+        self.priority = deepcopy(row["priority"])
+        self.refresh_order()
+        self.preset_status.config(
+            text=f"已载入预设「{row['name']}」，请点击「应用到任务」。"
+        )
+
+    def delete_preset(self):
+        name = self.preset.get()
+        if not name:
+            return
+        if not messagebox.askyesno(
+            "删除预设",
+            f"删除优先度预设「{name}」？\n当前优先列表和已保存的任务配置不会改变。",
+            parent=self,
+        ):
+            return
+        try:
+            removed = preset_store.remove(name)
+        except (OSError, ValueError) as exc:
+            return messagebox.showwarning("删除预设", str(exc), parent=self)
+        self.refresh_presets()
+        self.preset_status.config(
+            text=f"已删除预设「{name}」" if removed else f"预设「{name}」已不存在"
+        )
 
     def add(self):
         levels = ranks(self.priority)

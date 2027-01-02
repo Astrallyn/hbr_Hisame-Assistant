@@ -67,43 +67,38 @@ class Preferences:
         ).pack(fill="x", pady=(px(6), 0))
         frame(panel, LINE, height=1).pack(fill="x", pady=px(14))
 
-        row = frame(panel)
-        row.pack(fill="x")
-        label(row, "版本更新", 11, bold=True).pack(side="left")
-        self.updates = UpdateCenter(app, row) if RELEASE_REPO else None
-        if not self.updates:
-            button(row, "检查更新", None, "secondary", state="disabled", width=12).pack(
-                side="right"
+        self.updates = self.receive_notices = self.notices = None
+        if RELEASE_REPO:
+            row = frame(panel)
+            row.pack(fill="x")
+            label(row, "版本更新", 11, bold=True).pack(side="left")
+            self.updates = UpdateCenter(app, row)
+            self.receive_notices = self.updates.enabled
+            self.notices = Checkbutton(
+                panel,
+                text="接收更新公告",
+                font=font(10, True),
+                variable=self.receive_notices,
+                command=self.updates.toggle,
+                bg=CARD,
+                fg=TEXT,
+                activeforeground=TEAL,
+                activebackground=CARD,
+                selectcolor=CARD,
+                anchor="w",
+                padx=0,
             )
-        self.receive_notices = (
-            self.updates.enabled if self.updates else tk.BooleanVar(win, False)
-        )
-        self.notices = Checkbutton(
-            panel,
-            text="接收更新公告",
-            font=font(10, True),
-            variable=self.receive_notices,
-            command=self.updates.toggle if self.updates else None,
-            state="normal" if self.updates else "disabled",
-            bg=CARD,
-            fg=TEXT,
-            activeforeground=TEAL,
-            activebackground=CARD,
-            selectcolor=CARD,
-            disabledforeground=MUTED,
-            anchor="w",
-            padx=0,
-        )
-        self.notices.pack(anchor="w", pady=(px(8), px(4)))
-        help_text = (
-            "每版只提醒一次。免安装版可在最新公告中一键更新。"
-            if self.updates
-            else "当前版本未配置更新渠道，检查更新和公告已停用。"
-        )
-        label(panel, help_text, 9, MUTED).pack(fill="x")
-        if self.updates:
-            label(panel, textvariable=self.updates.status, size=9, color=TEAL).pack(fill="x")
-        frame(panel, LINE, height=1).pack(fill="x", pady=px(14))
+            self.notices.pack(anchor="w", pady=(px(8), px(4)))
+            label(
+                panel,
+                "启动发现新版会立即提醒；勾选已读并关闭后本版不再提醒，发布新版本后恢复。",
+                9,
+                MUTED,
+            ).pack(fill="x")
+            label(panel, textvariable=self.updates.status, size=9, color=TEAL).pack(
+                fill="x"
+            )
+            frame(panel, LINE, height=1).pack(fill="x", pady=px(14))
         footer = frame(panel)
         footer.pack(fill="x")
         label(footer, "设置自动保存", 9, MUTED).pack(side="left")

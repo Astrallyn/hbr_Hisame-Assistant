@@ -10,7 +10,7 @@ from tkinter import ttk, messagebox
 import webbrowser
 
 from . import APP_NAME, APP_VERSION, RELEASE_REPO
-from .appearance import Text
+from .appearance import Checkbutton, Text
 from .catalog import ROOT, read_json, write_json
 from .ui_kit import CARD, MUTED, TEAL, TEXT, button, font, frame, label, px
 from .updates import latest, parse_release, version_number
@@ -27,6 +27,9 @@ class UpdateCenter:
         self.updating = False
         self.pending = self.window = self.window_release = None
         self.open_after_check = False
+        self.immediate = False
+        self.first_check = True
+        self.dismissed = ()
         self.status = tk.StringVar(self.root)
         self.state = (
             Path(os.getenv("LOCALAPPDATA") or Path.home())
@@ -72,7 +75,7 @@ class UpdateCenter:
         self.notice_button.pack(side="right", padx=px(8))
         self.timer = self.retry = None
         if self.enabled.get():
-            self.timer = self.root.after(1000, self.poll)
+            self.timer = self.root.after(0, self.poll)
         self.root.bind("<Destroy>", self.close, add="+")
 
     @property
@@ -88,6 +91,8 @@ class UpdateCenter:
         data = {**self.saved, self.history_key: entries}
         if self.seen:
             data[RELEASE_REPO] = "v" + ".".join(map(str, self.seen))
+        else:
+            data.pop(RELEASE_REPO, None)
         if data == self.saved:
             return
         try:
@@ -118,7 +123,9 @@ class UpdateCenter:
         self.saved = data
         self.cancel_jobs()
         if enabled:
-            self.timer = self.root.after(1000, self.poll)
+            self.first_check = True
+            self.dismissed = ()
+            self.timer = self.root.after(0, self.poll)
 
     def close(self, event):
         if event.widget is self.root:
@@ -128,11 +135,12 @@ class UpdateCenter:
         self.timer = None
         if not self.enabled.get():
             return
+        immediate, self.first_check = self.first_check, False
         self.timer = self.root.after(CHECK_MS, self.poll)
         if RELEASE_REPO and not self.running:
-            self.check(False)
+            self.check(False, immediate=immediate)
 
-    def check(self, manual):
+    def check(self, manual, *, immediate=False):
         if self.updating:
             return
         if not manual and not self.enabled.get():
@@ -140,6 +148,7 @@ class UpdateCenter:
         self.manual |= manual
         if self.running:
             return
+        self.immediate = immediate
         self.running = True
         self.check_button.config(text="正在检查…", state="disabled")
 
@@ -159,6 +168,7 @@ class UpdateCenter:
 
     def error(self, reason):
         self.open_after_check = False
+        self.immediate = False
         if self.reset():
             panel = self.check_button.winfo_toplevel()
             messagebox.showwarning(
@@ -174,6 +184,7 @@ class UpdateCenter:
         if isinstance(release, str):
             self.error(release)
             return
+        immediate, self.immediate = self.immediate, False
         manual = self.reset()
         if not manual and not self.enabled.get():
             return
@@ -189,22 +200,26 @@ class UpdateCenter:
             self.open_after_check = False
             self.view()
         else:
-            self.schedule_notice(manual)
+            self.schedule_notice(manual, immediate=immediate)
 
-    def schedule_notice(self, manual=False):
+    def schedule_notice(self, manual=False, *, immediate=False):
         release = self.current
         if not release or not self.enabled.get():
             return
         version = version_number(release.tag)
-        if version < version_number(APP_VERSION) or version <= self.seen:
+        if (
+            version < version_number(APP_VERSION)
+            or version <= self.seen
+            or (not manual and version <= self.dismissed)
+        ):
             return
         if manual and not (self.window and self.window.winfo_exists()):
             self.view()
         else:
             self.pending = release
-            self.announce()
+            self.announce(immediate=immediate)
 
-    def announce(self):
+    def announce(self, *, immediate=False):
         if self.retry:
             self.root.after_cancel(self.retry)
             self.retry = None
@@ -213,25 +228,42 @@ class UpdateCenter:
         if version_number(self.pending.tag) <= self.seen:
             self.pending = None
             return
-        try:
-            focus = self.root.focus_get()
-        except (tk.TclError, KeyError):
-            focus = None
-        if (
+        blocked = (
             self.app.control
             or self.app.busy
             or self.app.confirming
             or (self.window and self.window.winfo_exists())
             or self.root.grab_current()
             or self.root.state() in ("iconic", "withdrawn")
-            or not focus
-            or focus.winfo_toplevel() is not self.root
-        ):
-            self.retry = self.root.after(5000, self.announce)
+        )
+        if not immediate and not blocked:
+            try:
+                focus = self.root.focus_get()
+            except (tk.TclError, KeyError):
+                focus = None
+            blocked = not focus or focus.winfo_toplevel() is not self.root
+        if blocked:
+            self.retry = self.root.after(5000, lambda: self.announce(immediate=immediate))
             return
-        self.view()
+        self.view(immediate=immediate)
 
-    def view(self):
+    def close_announcement(self, read=None):
+        """关闭公告窗口；只有用户明确勾选已读并关闭时才跨启动抑制提醒。"""
+        release = self.window_release
+        if release is not None:
+            version = version_number(release.tag)
+            self.dismissed = max(self.dismissed, version)
+            if read is True and version > self.seen:
+                self.seen = version
+            elif read is False and self.seen >= version:
+                self.seen = max(
+                    (key for key in self.history if key < version), default=()
+                )
+            self.save_notices()
+        if self.window and self.window.winfo_exists():
+            self.window.destroy()
+
+    def view(self, *, immediate=False):
         if self.updating:
             self.window.lift()
             return
@@ -276,7 +308,7 @@ class UpdateCenter:
         info.pack(fill="x", pady=px(6))
         title = label(panel, "", 11, TEXT, True, wraplength=px(430), justify="left")
         title.pack(fill="x")
-        actions = InstallControls(self, panel, picker, releases)
+        actions = self.controls = InstallControls(self, panel, picker, releases)
         box = frame(panel)
         box.pack(fill="both", expand=True, pady=px(12))
         notes = Text(
@@ -308,16 +340,13 @@ class UpdateCenter:
             notes.yview_moveto(0)
             notes.config(state="disabled")
 
-        def shown(event):
-            if event.widget is win and version_number(release.tag) > self.seen:
-                self.seen = version_number(release.tag)
-                self.save_notices()
-
         picker.bind("<<ComboboxSelected>>", display)
-        win.bind("<Map>", shown, add="+")
         display()
         win.lift()
-        win.focus_set()
+        if immediate:
+            win.focus_force()
+        else:
+            win.focus_set()
 
     def open_page(self, url):
         try:
@@ -346,6 +375,23 @@ class InstallControls:
         self.close = button(footer, "关闭", self.dismiss)
         self.close.pack(side="right", padx=px(8))
         self.install = button(footer, "一键更新", self.start, "primary")
+        self.read = tk.BooleanVar(self.win, value=False)
+        self.read_applies = False
+        self.read_box = Checkbutton(
+            panel,
+            text="已读（关闭后下次启动不再弹出，直到新版本发布）",
+            variable=self.read,
+            font=font(9, True),
+            bg=CARD,
+            fg=TEAL,
+            activebackground=CARD,
+            activeforeground=TEAL,
+            selectcolor=CARD,
+            disabledforeground=MUTED,
+            cursor="hand2",
+            highlightthickness=0,
+        )
+        self.read_box.pack(side="bottom", anchor="w", pady=(px(6), 0))
         self.progress = ttk.Progressbar(panel, maximum=100)
         self.hint = label(panel, "", 9, MUTED, wraplength=px(430), justify="left")
         self.hint.pack(side="bottom", fill="x", pady=px(6))
@@ -355,6 +401,19 @@ class InstallControls:
     def display(self, item):
         self.item = item
         self.install.pack_forget()
+        self.read_applies = item == self.center.current
+        if self.read_applies:
+            self.read.set(version_number(item.tag) <= self.center.seen)
+            self.read_box.config(
+                state="normal",
+                text=f"已读 {item.tag}（关闭后下次启动不再弹出，直到新版本发布）",
+            )
+        else:
+            self.read.set(False)
+            self.read_box.config(
+                state="disabled",
+                text="已读（仅最新公告可设置）",
+            )
         if item == self.center.current and item.newer and self.can_install:
             self.install.pack(side="right", before=self.close)
             self.hint.config(text="请先保存修改。更新完成后自动重启，保留已保存的配置、队伍和战斗轴。")
@@ -365,7 +424,9 @@ class InstallControls:
 
     def dismiss(self):
         if not self.center.updating:
-            self.win.destroy()
+            self.center.close_announcement(
+                self.read.get() if self.read_applies else None
+            )
         elif not self.installing:
             self.cancel.set()
             self.close.config(state="disabled", text="取消中…")

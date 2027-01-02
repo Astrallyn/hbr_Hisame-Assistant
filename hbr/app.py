@@ -322,6 +322,14 @@ class App:
         except (OSError, ValueError, KeyError, TypeError) as exc:
             messagebox.showerror("读取国服地图失败", str(exc), parent=self.root)
 
+    def show_spiral_latents(self):
+        from .spiral_latents_ui import LatentBrowser
+
+        try:
+            return LatentBrowser(self.root)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            messagebox.showerror("读取潜能数据库失败", str(exc), parent=self.root)
+
     def edit_spiral_cards(self):
         try:
             return CardEditor(self.root, self.spiral_priority, self.set_spiral_cards)

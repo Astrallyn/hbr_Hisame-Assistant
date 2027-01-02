@@ -265,3 +265,80 @@ class Tooltip:
         except tk.TclError:
             pass
         self.window = None
+
+
+class RowTooltip:
+    """表格行悬停提示。按鼠标所在行更新文本，提示窗口不获取焦点。"""
+
+    def __init__(self, widget, describe, hit_test=None):
+        self.widget = widget
+        self.describe = describe
+        self.hit_test = hit_test or (lambda event: widget.identify_row(event.y))
+        self.window = self.row = None
+        for sequence, callback in (
+            ("<Motion>", self.motion),
+            ("<MouseWheel>", self.hide),
+            ("<Leave>", self.hide),
+            ("<ButtonPress>", self.hide),
+            ("<Destroy>", self.hide),
+        ):
+            widget.bind(sequence, callback, add="+")
+
+    def motion(self, event):
+        row = self.hit_test(event)
+        if not row:
+            self.hide()
+            return
+        if row == self.row and self.window is not None:
+            return
+        self.hide()
+        text = self.describe(row)
+        if not text:
+            return
+        self.row = row
+        self.show(text, event.x_root, event.y_root)
+
+    def show(self, text, x_root, y_root):
+        if self.window is not None or not self.widget.winfo_exists():
+            return
+        tip = self.window = tk.Toplevel(self.widget)
+        tip.wm_overrideredirect(True)
+        try:
+            tip.wm_attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        skin = getattr(self.widget._root(), "appearance", None)
+        color = skin.color if skin is not None else lambda value, option="bg": value
+        tk.Label(
+            tip,
+            text=text,
+            justify="left",
+            wraplength=px(390),
+            bg=color(CARD),
+            fg=color(TEXT),
+            font=font(9),
+            padx=px(10),
+            pady=px(7),
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=color(LINE),
+        ).pack()
+        tip.update_idletasks()
+        width, height = tip.winfo_reqwidth(), tip.winfo_reqheight()
+        screen_w, screen_h = tip.winfo_screenwidth(), tip.winfo_screenheight()
+        x, y = x_root + px(14), y_root + px(18)
+        if x + width > screen_w - px(8):
+            x = x_root - width - px(12)
+        if y + height > screen_h - px(8):
+            y = y_root - height - px(12)
+        tip.wm_geometry(f"+{max(0, x)}+{max(0, y)}")
+
+    def hide(self, _event=None):
+        self.row = None
+        if self.window is None:
+            return
+        try:
+            self.window.destroy()
+        except tk.TclError:
+            pass
+        self.window = None

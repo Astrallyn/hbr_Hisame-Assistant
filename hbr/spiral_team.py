@@ -1,10 +1,9 @@
 """梦幻螺旋的编队、潜能与流程接口。槽位始终按初始编队编号。"""
 
 from dataclasses import dataclass, field
-from functools import lru_cache
 
-from .catalog import ROOT, read_json
 from .settings import SPIRAL_BATTLES
+from .spiral_latents import abilities
 
 
 @dataclass(frozen=True)
@@ -20,12 +19,6 @@ class SpiralFight:
 @dataclass(frozen=True)
 class ReadTraits:
     label: str = "梦幻螺旋 · 读取本次获得的潜能特性"
-
-
-@lru_cache(maxsize=1)
-def abilities():
-    rows = read_json(ROOT / "data" / "spiral" / "spiral.json")["latent"]
-    return {row["id"]: row for row in rows}
 
 
 def roster(names):

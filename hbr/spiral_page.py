@@ -45,6 +45,9 @@ class SpiralPage:
         self.battle_button.pack(side="right", padx=px(8))
         route_button = button(heading, "路线编辑", self.edit_route, "secondary")
         route_button.pack(side="right")
+        button(heading, "潜能数据库", app.show_spiral_latents, "secondary").pack(
+            side="right", padx=(0, px(8))
+        )
         app.combat.actions.append(route_button)
 
         form = frame(left)
