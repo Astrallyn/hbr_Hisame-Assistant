@@ -66,6 +66,66 @@ class AxisTests(TestCase):
         self.assertEqual((defaults[2].enemy, defaults[2].limiter), (0, True))
         self.assertTrue(all("通常攻击" in s.label for s in defaults))
 
+    def test_od_bonus3_extra_skips_idle_members_only(self):
+        self.doc["team"]["members"][0].update(character="瑞原 蓝娜", default="通常攻击")
+        self.doc["team"]["members"][2].update(character="七濑 七海", default="指挥行动")
+        self.row["od"] = "od3/Bonus1"
+        for extra in (False, False, True, True):
+            row = axis_store.blank([1, 2, 3])
+            row["extra"] = extra
+            axis_store.set_move(row, 2, name="凌空铁锤")
+            self.doc["turns"].append(row)
+        # 兼容显式 defaults 列表和无 defaults 的旧轴。
+        row["defaults"] = [1, 3]
+        steps = axis_store.executable(self.doc, self.db)
+        regular = [s for s in steps if "T1 od3/Bonus3" in s.label]
+        self.assertEqual([s.actor for s in regular if s.kind == "default"], [1, 3])
+        bonus = [s for s in steps if "追加回合 od3/Bonus3" in s.label]
+        self.assertEqual([s.kind for s in bonus], ["ready", "skill", "attack"] * 2)
+        self.assertIn("瑞原 蓝娜、七濑 七海", bonus[-1].label)
+        axis_store.select_default(row, 3, click=True)
+        last = axis_store.executable(self.doc, self.db)[-4:]
+        self.assertEqual([s.actor for s in last], [0, 2, 3, 0])
+        self.assertIn("指挥行动", last[2].label)
+
+    def test_skip_and_force_round_trip(self):
+        self.doc.update(name="默认行动测试", dual=True)
+        self.row.update(defaults=[1, 3], changes=[2], enemies={}, limiters={"2": False})
+        self.row.pop("kishin")
+        axis_store.set_move(self.row, 2, name="凌空铁锤")
+        self.row["enemies"]["2"] = 1
+        axis_store.select_default(self.row, 2, click=False)
+        axis_store.select_default(self.row, 3, click=True)
+        self.assertTrue(axis_store.use_preselection(self.row, 2))
+        self.assertFalse(axis_store.has_controls(self.row, 2))
+        with TemporaryDirectory() as folder:
+            path = axis_store.save(self.doc, self.db, folder=Path(folder))
+            doc = axis_store.decode(read_json(path), None, self.db)
+        steps = axis_store.executable(doc, self.db)
+        self.assertEqual([(s.kind, s.actor) for s in steps],
+                         [("ready", 0), ("default", 1), ("default", 3), ("attack", 0)])
+        axis_store.set_move(self.row, 2, name="凌空铁锤")
+        self.assertNotIn("2", self.row["default_clicks"])
+        axis_store.change_actor(self.doc, 0, 2, 4)
+        self.assertNotIn("default_clicks", self.row)
+
+    def test_extra_preserves_controls_and_side_skill(self):
+        self.doc["dual"] = True
+        row = axis_store.blank([1, 2, 3])
+        row.update(extra=True, side_skill=1, limiters={"1": False}, changes=[2], enemies={"3": 2})
+        self.doc["turns"].append(row)
+        steps = [s for s in axis_store.executable(self.doc, self.db) if "追加回合" in s.label]
+        self.assertEqual([s.kind for s in steps],
+                         ["ready", "change", "side", "default", "default", "default", "attack"])
+        self.assertIs(steps[3].limiter, False)
+        self.assertEqual(steps[5].enemy, 2)
+
+    def test_bad_default_clicks_rejected(self):
+        for value in ([], {"4": False}, {"1": 1}, {"2": False}):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "默认行动"):
+                self.row["default_clicks"] = value
+                axis_store.executable(self.doc, self.db)
+
     def test_kishin_and_default_or_swap(self):
         axis_store.select_default(self.row, 2)
         axis_store.change_actor(self.doc, 0, 1, 3)

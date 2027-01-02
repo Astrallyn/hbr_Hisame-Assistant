@@ -3,7 +3,7 @@
 from collections import deque
 from dataclasses import dataclass
 from .axis_special import changes_portrait, form_label
-from .axis_store import AFTER, BEFORE, EXTRA, member, turn_options
+from .axis_store import AFTER, BEFORE, EXTRA, member, turn_options, use_preselection
 
 
 @dataclass(frozen=True)
@@ -121,8 +121,12 @@ def compile_steps(doc):
                 )
             )
         moved = {move["actor"] for move in row["moves"]}
+        skipped = []
         for actor in front:
             if actor in moved:
+                continue
+            if use_preselection(row, actor):
+                skipped.append(member(doc, actor)["character"])
                 continue
             enemy = enemies.get(str(actor), 0)
             limiter = limiters.get(str(actor))
@@ -142,6 +146,8 @@ def compile_steps(doc):
         following = rows[i + 1] if i + 1 < len(rows) else {}
         post = starts(following) if following.get("od_position") == AFTER else 0
         suffix = f"并预约后置 OD{post}" if post else ""
+        if skipped:
+            suffix += " · 跳过选招：" + "、".join(skipped)
         steps.append(
             AxisStep("attack", f"{prefix} · 开始行动{suffix}", front=front, level=post)
         )

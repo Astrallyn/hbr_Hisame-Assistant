@@ -206,23 +206,48 @@ def change_actor(doc, index, pos, n):
         if n and n in slots:
             break
         if i != index and (
-            not n or prev in row.get("changes", []) or str(prev) in row.get("limiters", {})
+            not n or str(prev) in row.get("default_clicks", {})
+            or prev in row.get("changes", []) or str(prev) in row.get("limiters", {})
             or str(prev) in row.get("form_targets", {})
             or any(m["actor"] == prev for m in row["moves"])
         ):
             break
-        if prev in row.get("changes", []):
-            row["changes"].remove(prev)
-        row.get("limiters", {}).pop(str(prev), None)
-        row.get("form_targets", {}).pop(str(prev), None)
+        clear_controls(row, prev)
         set_move(row, prev)
         slots[pos] = n
 
 
-def select_default(row, n):
+def clear_controls(row, n):
+    if n in row.get("changes", []):
+        row["changes"].remove(n)
+    row.get("limiters", {}).pop(str(n), None)
+    row.get("form_targets", {}).pop(str(n), None)
+
+
+def select_default(row, n, *, click=None):
     set_move(row, n)
     if "defaults" in row:
         row["defaults"].append(n)
+    if click is not None:
+        row.setdefault("default_clicks", {})[str(n)] = click
+        if not click:
+            clear_controls(row, n)
+
+
+def has_controls(row, n):
+    return n in row.get("changes", []) or any(
+        str(n) in row.get(k, {}) for k in ("form_targets", "limiters", "enemies")
+    )
+
+
+def use_preselection(row, n):
+    """旧轴仅追加回合沿用游戏预选。显式选择在所有回合生效。"""
+    if not is_default(row, n) or any(m["actor"] == n for m in row["moves"]):
+        return False
+    click = row.get("default_clicks", {}).get(str(n))
+    if click is not None:
+        return not click
+    return row.get("extra", False) and not has_controls(row, n)
 
 
 def is_default(row, n):
@@ -234,6 +259,10 @@ def set_move(row, n, sid="", name="", target=0):
     row.get("enemies", {}).pop(str(n), None)
     if n in row.get("defaults", []):
         row["defaults"].remove(n)
+    if "default_clicks" in row:
+        row["default_clicks"].pop(str(n), None)
+        if not row["default_clicks"]:
+            del row["default_clicks"]
     old = next(
         (i for i, v in enumerate(row["moves"]) if v["actor"] == n), len(row["moves"])
     )
@@ -324,6 +353,15 @@ def validate(doc, db, *, allow_pending_target=False):
         seen = set(defaults)
         if len(seen) != len(defaults) or not seen.issubset(selected):
             raise ValueError(f"第 {turn} 行默认行动有误")
+        clicks = row.get("default_clicks", {})
+        if not isinstance(clicks, dict) or any(
+            key not in {str(n) for n in selected} or type(click) is not bool
+            or not is_default(row, int(key))
+            or (not click and has_controls(row, int(key)))
+            for key, click in clicks.items()
+        ):
+            raise ValueError(f"第 {turn} 行默认行动/跳过设置与角色或操作冲突")
+        seen.update(map(int, clicks))
         for m in row["moves"]:
             actor, target = m["actor"], m["target"]
             if actor not in selected or actor in seen:
